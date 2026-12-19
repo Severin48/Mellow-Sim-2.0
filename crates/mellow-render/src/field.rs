@@ -1,10 +1,19 @@
-//! The per-pixel result of the iteration stage, before coloring.
+//! The per-pixel result of the iteration stage, before coloring, and the CPU renderer that
+//! produces it.
 //!
-//! For now this holds the smooth iteration count and the integer iteration class per pixel; it
-//! grows into the raw field (architecture §4.2) in later phases.
+//! For now a field holds the smooth iteration count and the integer iteration class per pixel;
+//! it grows into the raw field (architecture §4.2) in later phases. [`PixelRenderer`] picks the
+//! tier for a view ([`Tier::for_spacing`]), computes the reference orbit once for the
+//! perturbation tiers, and then iterates single pixels.
 
-use mellow_fractal::{Escape, escape_time, escape_time_fast};
+use std::time::{Duration, Instant};
 
+use mellow_fractal::{
+    Delta, Escape, ReferenceOrbit, escape_time, escape_time_fast, perturb, reference,
+};
+use mellow_math::{BigFloat, F64Complex, FloatExpComplex};
+
+use crate::tier::Tier;
 use crate::view::View;
 
 /// Cycle-detection tolerance as a fraction of the pixel spacing. Far below one pixel, so slowly
@@ -24,6 +33,146 @@ pub enum DirectKernel {
     Checked,
 }
 
+/// How to render: the direct kernel, and optionally a forced tier (for comparisons and tests;
+/// `None` picks the tier from the pixel spacing).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RenderOptions {
+    /// Loop of the direct tier.
+    pub kernel: DirectKernel,
+    /// Tier to use instead of [`Tier::for_spacing`].
+    pub tier: Option<Tier>,
+}
+
+/// How a field was rendered.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RenderStats {
+    /// The tier used.
+    pub tier: Tier,
+    /// Precision of the reference orbit in bits (0 for the direct tier).
+    pub precision: u32,
+    /// Stored reference iterates, `Z_0` included (0 for the direct tier).
+    pub reference_len: usize,
+    /// Whether the reference point escaped before `max_iter`.
+    pub reference_escaped: bool,
+    /// Time spent computing the reference orbit.
+    pub reference_time: Duration,
+}
+
+impl Default for RenderStats {
+    /// A direct-tier render (no reference orbit).
+    fn default() -> Self {
+        Self {
+            tier: Tier::Direct,
+            precision: 0,
+            reference_len: 0,
+            reference_escaped: false,
+            reference_time: Duration::ZERO,
+        }
+    }
+}
+
+/// A view prepared for iterating single pixels: tier chosen, reference orbit computed.
+#[derive(Debug)]
+pub struct PixelRenderer<'v> {
+    view: &'v View,
+    max_iter: u32,
+    kernel: DirectKernel,
+    /// Direct tier: center as `f64`, spacing as `f64`, and the cycle tolerance.
+    center: (f64, f64),
+    units_per_pixel: f64,
+    cycle_eps: f64,
+    orbit: Option<ReferenceOrbit>,
+    stats: RenderStats,
+}
+
+impl<'v> PixelRenderer<'v> {
+    /// Prepares `view` for iteration with at most `max_iter` steps per pixel (clamped to
+    /// [`Field::MAX_ITER_LIMIT`]). The reference orbit polls `cancelled`; `None` means it was
+    /// cancelled.
+    #[must_use]
+    pub fn new(
+        view: &'v View,
+        max_iter: u32,
+        options: RenderOptions,
+        cancelled: impl Fn() -> bool,
+    ) -> Option<Self> {
+        let max_iter = max_iter.min(Field::MAX_ITER_LIMIT);
+        let tier = options
+            .tier
+            .unwrap_or_else(|| Tier::for_spacing(view.spacing()));
+        let start = Instant::now();
+        let orbit = if tier.is_perturbation() {
+            // The center may carry fewer bits if its size changed outside `View::set_size`.
+            let mut c = view.center.clone();
+            let bits = view.precision();
+            c.re.set_precision(c.re.precision().max(bits));
+            c.im.set_precision(c.im.precision().max(bits));
+            Some(reference(&c, max_iter, cancelled)?)
+        } else {
+            None
+        };
+        let units_per_pixel = view.units_per_pixel();
+        let stats = RenderStats {
+            tier,
+            precision: orbit.as_ref().map_or(0, |_| view.precision()),
+            reference_len: orbit.as_ref().map_or(0, ReferenceOrbit::len),
+            reference_escaped: orbit.as_ref().is_some_and(ReferenceOrbit::escaped),
+            reference_time: start.elapsed(),
+        };
+        Some(Self {
+            view,
+            max_iter,
+            kernel: options.kernel,
+            center: view.center_f64(),
+            units_per_pixel,
+            cycle_eps: CYCLE_EPS_PER_PIXEL * units_per_pixel,
+            orbit,
+            stats,
+        })
+    }
+
+    /// The tier and reference statistics.
+    #[must_use]
+    pub fn stats(&self) -> &RenderStats {
+        &self.stats
+    }
+
+    /// The iteration limit in use.
+    #[must_use]
+    pub fn max_iter(&self) -> u32 {
+        self.max_iter
+    }
+
+    /// Iterates pixel `(x, y)`.
+    #[must_use]
+    pub fn pixel(&self, x: u32, y: u32) -> Escape {
+        match (self.stats.tier, &self.orbit) {
+            (Tier::PerturbF64, Some(orbit)) => self.perturb::<F64Complex>(orbit, x, y),
+            (Tier::PerturbFloatExp, Some(orbit)) => self.perturb::<FloatExpComplex>(orbit, x, y),
+            _ => {
+                // Same arithmetic as Phase 1's `View::pixel_to_complex`, so direct renders stay
+                // bit-identical to the baselines.
+                let (dx, dy) = self
+                    .view
+                    .screen_offset(f64::from(x) + 0.5, f64::from(y) + 0.5);
+                let re = self.center.0 + dx * self.units_per_pixel;
+                let im = self.center.1 + dy * self.units_per_pixel;
+                match self.kernel {
+                    DirectKernel::Plain => escape_time(re, im, self.max_iter),
+                    DirectKernel::Checked => {
+                        escape_time_fast(re, im, self.max_iter, self.cycle_eps)
+                    }
+                }
+            }
+        }
+    }
+
+    fn perturb<D: Delta>(&self, orbit: &ReferenceOrbit, x: u32, y: u32) -> Escape {
+        let dc = D::from_floatexp(self.view.pixel_delta(x, y));
+        perturb(D::reference(orbit), dc, self.max_iter)
+    }
+}
+
 /// Per-pixel iteration results of one render, row-major with row 0 at the top.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Field {
@@ -39,6 +188,8 @@ pub struct Field {
     /// [`Field::PERIODIC`] for proven interior and [`Field::UNRESOLVED`] for pixels that hit
     /// `max_iter`. Used for statistics such as the automatic iteration limit.
     pub iter: Vec<u32>,
+    /// Tier and reference orbit used.
+    pub stats: RenderStats,
 }
 
 impl Field {
@@ -78,28 +229,28 @@ impl Field {
     }
 }
 
-/// Iterates every pixel of `view` with the checked direct f64 loop, single-threaded and row by
-/// row.
+/// Iterates every pixel of `view` with the tier its depth calls for, single-threaded and row
+/// by row.
 #[must_use]
 pub fn render_cpu(view: &View, max_iter: u32) -> Field {
-    render_cpu_cancellable(view, max_iter, DirectKernel::Checked, || false)
+    render_cpu_cancellable(view, max_iter, RenderOptions::default(), || false)
         .expect("a render that is never cancelled completes")
 }
 
-/// Like [`render_cpu`] with a choice of `kernel`, polling `cancelled` before each pixel and
-/// returning `None` as soon as it reports `true` (per pixel, because one deep row can take
-/// seconds). Used by interactive frontends to drop renders that a newer view superseded.
+/// Like [`render_cpu`] with `options`, polling `cancelled` during the reference orbit and
+/// before each pixel, and returning `None` as soon as it reports `true` (per pixel, because one
+/// deep row can take seconds). Used by interactive frontends to drop renders that a newer view
+/// superseded.
 ///
 /// `max_iter` is clamped to [`Field::MAX_ITER_LIMIT`].
 #[must_use]
 pub fn render_cpu_cancellable(
     view: &View,
     max_iter: u32,
-    kernel: DirectKernel,
+    options: RenderOptions,
     cancelled: impl Fn() -> bool,
 ) -> Option<Field> {
-    let max_iter = max_iter.min(Field::MAX_ITER_LIMIT);
-    let cycle_eps = CYCLE_EPS_PER_PIXEL * view.units_per_pixel();
+    let renderer = PixelRenderer::new(view, max_iter, options, &cancelled)?;
     let len = view.width as usize * view.height as usize;
     let mut mu = Vec::with_capacity(len);
     let mut iter = Vec::with_capacity(len);
@@ -108,13 +259,8 @@ pub fn render_cpu_cancellable(
             if cancelled() {
                 return None;
             }
-            let (re, im) = view.pixel_to_complex(x, y);
-            let escape = match kernel {
-                DirectKernel::Plain => escape_time(re, im, max_iter),
-                DirectKernel::Checked => escape_time_fast(re, im, max_iter, cycle_eps),
-            };
             // f32 is ample precision for coloring.
-            let (m, n) = match escape {
+            let (m, n) = match renderer.pixel(x, y) {
                 Escape::Escaped { iter, mu } => (mu as f32, iter),
                 Escape::Periodic { .. } => (f32::NAN, Field::PERIODIC),
                 Escape::Interior => (f32::NAN, Field::UNRESOLVED),
@@ -126,10 +272,25 @@ pub fn render_cpu_cancellable(
     Some(Field {
         width: view.width,
         height: view.height,
-        max_iter,
+        max_iter: renderer.max_iter(),
         mu,
         iter,
+        stats: renderer.stats().clone(),
     })
+}
+
+/// Iterates only `pixels` of `view` (for comparisons with ground truth), returning the full
+/// [`Escape`] of each and the render statistics.
+#[must_use]
+pub fn render_pixels(
+    view: &View,
+    max_iter: u32,
+    options: RenderOptions,
+    pixels: &[(u32, u32)],
+) -> (Vec<Escape>, RenderStats) {
+    let renderer = PixelRenderer::new(view, max_iter, options, || false).expect("never cancelled");
+    let escapes = pixels.iter().map(|&(x, y)| renderer.pixel(x, y)).collect();
+    (escapes, renderer.stats().clone())
 }
 
 #[cfg(test)]
@@ -141,8 +302,13 @@ mod tests {
         f.mu.iter().map(|m| m.to_bits()).collect()
     }
 
+    /// A direct-tier render with `kernel` (forced, so deeper test views stay direct).
     fn render(view: &View, max_iter: u32, kernel: DirectKernel) -> Field {
-        render_cpu_cancellable(view, max_iter, kernel, || false).expect("not cancelled")
+        let options = RenderOptions {
+            kernel,
+            tier: Some(Tier::Direct),
+        };
+        render_cpu_cancellable(view, max_iter, options, || false).expect("not cancelled")
     }
 
     #[test]
@@ -167,7 +333,7 @@ mod tests {
         assert_eq!(bits(&full), bits(&render_cpu(&view, 100)));
         // Cancel after three pixels: the poll runs once per pixel.
         let polls = Cell::new(0);
-        let cancelled = render_cpu_cancellable(&view, 100, DirectKernel::Checked, || {
+        let cancelled = render_cpu_cancellable(&view, 100, RenderOptions::default(), || {
             polls.set(polls.get() + 1);
             polls.get() > 3
         });
@@ -208,13 +374,7 @@ mod tests {
             (-1.754_877_666, 0.0, 1e5, 20_000),
         ];
         for (re, im, zoom, max_iter) in views {
-            let view = View {
-                center_re: re,
-                center_im: im,
-                zoom,
-                width: 96,
-                height: 54,
-            };
+            let view = View::from_f64(re, im, zoom, 96, 54);
             let plain = render(&view, max_iter, DirectKernel::Plain);
             let checked = render(&view, max_iter, DirectKernel::Checked);
             assert_eq!(
@@ -240,6 +400,81 @@ mod tests {
         assert_eq!(escaped + periodic + unresolved, 64 * 36);
         assert!(periodic > 0 && escaped > 0);
         assert_eq!(field.max_iter, 500);
+    }
+
+    #[test]
+    fn tier_follows_the_depth() {
+        let shallow = render_cpu(&View::home(8, 6), 100);
+        assert_eq!(shallow.stats.tier, Tier::Direct);
+        assert_eq!(shallow.stats.reference_len, 0);
+
+        let zoom: mellow_math::FloatExp = "1e400".parse().unwrap();
+        let center = mellow_math::BigComplex::parse("0", "1", 64).unwrap();
+        let deep = View::new(center, zoom, 16, 9);
+        let field = render_cpu(&deep, 3000);
+        let s = &field.stats;
+        assert_eq!(s.tier, Tier::PerturbFloatExp);
+        assert_eq!((s.reference_len, s.reference_escaped), (3001, false));
+        assert_eq!(s.precision, deep.precision());
+        // c = i is a Misiurewicz point: everything around it escapes, after ~1100 iterations.
+        let (escaped, _, _) = field.class_counts();
+        assert_eq!(escaped, 16 * 9);
+        assert!(
+            field.iter.iter().all(|&n| (1000..1300).contains(&n)),
+            "{:?}",
+            field.iter
+        );
+        // The f64 tier sees no pixel offsets at this depth: a flat image.
+        let options = RenderOptions {
+            tier: Some(Tier::PerturbF64),
+            ..RenderOptions::default()
+        };
+        let flat = render_cpu_cancellable(&deep, 3000, options, || false).unwrap();
+        assert!(flat.iter.iter().all(|&n| n == flat.iter[0]));
+    }
+
+    #[test]
+    fn render_pixels_matches_the_field() {
+        let view = View::from_f64(
+            -0.743_643_887_037_158_7,
+            0.131_825_904_205_311_97,
+            1e14,
+            12,
+            8,
+        );
+        let field = render_cpu(&view, 5000);
+        assert_eq!(field.stats.tier, Tier::PerturbF64);
+        let (escapes, stats) =
+            render_pixels(&view, 5000, RenderOptions::default(), &[(3, 2), (11, 7)]);
+        assert_eq!(stats.tier, Tier::PerturbF64);
+        for (e, (x, y)) in escapes.iter().zip([(3, 2), (11, 7)]) {
+            let expected = match e {
+                Escape::Escaped { mu, .. } => *mu as f32,
+                _ => f32::NAN,
+            };
+            let got = field.mu_at(x, y);
+            assert!(got.to_bits() == expected.to_bits(), "{got} vs {expected}");
+        }
+    }
+
+    #[test]
+    fn deep_render_cancels_during_the_reference() {
+        use std::cell::Cell;
+        let zoom: mellow_math::FloatExp = "1e100".parse().unwrap();
+        let view = View::new(
+            mellow_math::BigComplex::parse("0", "0", 64).unwrap(),
+            zoom,
+            4,
+            4,
+        );
+        // c = 0 never escapes: the reference would run all 10^8 steps if not cancelled.
+        let polls = Cell::new(0);
+        let r = render_cpu_cancellable(&view, 100_000_000, RenderOptions::default(), || {
+            polls.set(polls.get() + 1);
+            polls.get() > 2
+        });
+        assert!(r.is_none());
+        assert_eq!(polls.get(), 3);
     }
 
     #[test]

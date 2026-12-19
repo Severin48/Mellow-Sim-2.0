@@ -1,0 +1,9 @@
+description = "Home view, the whole set. Direct tier."
+source = "Phase 1 baseline view"
+center_re = "-0.75"
+center_im = "0"
+zoom = "1"
+width = 1280
+height = 720
+max_iter = 1000
+palette = "default"

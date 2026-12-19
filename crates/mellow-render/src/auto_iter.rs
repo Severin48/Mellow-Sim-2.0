@@ -2,9 +2,13 @@
 //!
 //! The rule looks only at pixels that are not proven interior. It raises the limit while many
 //! of them ran out of iterations *and* escapes still happen in the upper half of the range (so
-//! more iterations would change the image). It lowers the limit when even the slowest escapes
+//! more iterations would change the image), or when nothing escaped at all (deep views start
+//! with every pixel beyond the minimum limit). It lowers the limit when even the slowest escapes
 //! finish far below it. The two conditions leave a wide gap between them, so the value settles
 //! instead of oscillating.
+//!
+//! A view that is entirely unproven interior (perturbation has no interior checks yet) keeps
+//! raising up to [`AUTO_MAX_ITER_MAX`].
 
 use crate::field::Field;
 
@@ -53,13 +57,13 @@ pub fn suggest_max_iter(field: &Field) -> u32 {
 
     let half = field.max_iter / 2;
     let tail = escaped.iter().filter(|&&n| n > half).count();
-    if frac(unresolved) > RAISE_UNRESOLVED_FRACTION && frac(tail) > RAISE_TAIL_FRACTION {
+    let nothing_escaped = escaped.is_empty();
+    if nothing_escaped
+        || frac(unresolved) > RAISE_UNRESOLVED_FRACTION && frac(tail) > RAISE_TAIL_FRACTION
+    {
         return current.saturating_mul(RAISE_FACTOR).min(AUTO_MAX_ITER_MAX);
     }
 
-    if escaped.is_empty() {
-        return current;
-    }
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
@@ -78,7 +82,7 @@ pub fn suggest_max_iter(field: &Field) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::field::{DirectKernel, render_cpu_cancellable};
+    use crate::field::{RenderOptions, render_cpu_cancellable};
     use crate::view::View;
 
     /// A 1-row field from per-pixel classes.
@@ -90,6 +94,7 @@ mod tests {
             max_iter,
             mu: vec![0.0; iter.len()],
             iter,
+            stats: crate::field::RenderStats::default(),
         }
     }
 
@@ -108,6 +113,14 @@ mod tests {
         iter.extend([900; 50]);
         iter.extend([Field::UNRESOLVED; 100]);
         assert_eq!(suggest_max_iter(&field(1000, iter)), 2000);
+    }
+
+    #[test]
+    fn nothing_escaped_raises() {
+        let mut iter = vec![Field::UNRESOLVED; 100];
+        assert_eq!(suggest_max_iter(&field(256, iter.clone())), 512);
+        iter.extend([Field::PERIODIC; 1000]);
+        assert_eq!(suggest_max_iter(&field(256, iter)), 512);
     }
 
     #[test]
@@ -148,14 +161,17 @@ mod tests {
     #[test]
     fn converges_on_a_real_view() {
         // Seahorse valley at zoom 1e6: start low and follow the suggestions.
-        let mut view = View::home(96, 54);
-        view.center_re = -0.743_643_887_037_158_7;
-        view.center_im = 0.131_825_904_205_311_97;
-        view.zoom = 1e6;
+        let view = View::from_f64(
+            -0.743_643_887_037_158_7,
+            0.131_825_904_205_311_97,
+            1e6,
+            96,
+            54,
+        );
         let mut max_iter = AUTO_MAX_ITER_MIN;
         let mut history = vec![max_iter];
         for _ in 0..12 {
-            let f = render_cpu_cancellable(&view, max_iter, DirectKernel::Checked, || false)
+            let f = render_cpu_cancellable(&view, max_iter, RenderOptions::default(), || false)
                 .expect("not cancelled");
             let next = suggest_max_iter(&f);
             if next == max_iter {
@@ -164,7 +180,7 @@ mod tests {
             max_iter = next;
             history.push(max_iter);
         }
-        let f = render_cpu_cancellable(&view, max_iter, DirectKernel::Checked, || false)
+        let f = render_cpu_cancellable(&view, max_iter, RenderOptions::default(), || false)
             .expect("not cancelled");
         assert_eq!(
             suggest_max_iter(&f),

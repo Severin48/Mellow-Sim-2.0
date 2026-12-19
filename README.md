@@ -26,10 +26,15 @@ performance) is next. See [documentation/architecture.md](documentation/architec
 ```sh
 cargo build --release
 cargo run --release -p mellow-gui        # interactive explorer
+cargo run --release -p mellow-gui -- scenes/test/misiurewicz-i-1e-300.toml  # open a scene
 cargo run --release -p mellow-cli -- gpu # list GPU adapters and the one the renderer uses
 cargo run --release -p mellow-cli -- render --center=-0.75,0 --zoom 1 --size 1280x720 \
     --max-iter 1000 -o output/render.png  # still image (these are the defaults)
-# --max-iter auto picks the limit from preview renders; --plain disables the interior checks
+cargo run --release -p mellow-cli -- render --scene scenes/test/misiurewicz-i-1e-1000.toml \
+    -o output/deep.png                    # a scene file (flags override its values)
+# --max-iter auto picks the limit from preview renders; --plain disables the interior checks;
+# --tier direct|f64|floatexp forces an iteration method; --save-scene FILE writes the scene
+# Center and zoom take decimals of any length and depth, e.g. --zoom 1e1000.
 cargo bench -p mellow-fractal --bench escape  # criterion benchmarks of the per-pixel cost
 ```
 

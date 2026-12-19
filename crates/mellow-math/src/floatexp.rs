@@ -321,14 +321,20 @@ pub(crate) fn split_decimal(s: &str, max_digits: usize) -> Option<(bool, String,
 impl FromStr for FloatExp {
     type Err = ParseFloatExpError;
 
-    /// Parses a decimal literal such as `-1.5e-1000`. Relative error about 1e-15 (the digits
-    /// go through `f64`, the power of ten through [`FloatExp::powi`]).
+    /// Parses a decimal literal such as `-1.5e-1000`. Values in the normal `f64` range are
+    /// rounded correctly (through `f64` parsing); others have a relative error of about 1e-15
+    /// (the digits go through `f64`, the power of ten through [`FloatExp::powi`]).
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let err = || ParseFloatExpError(s.to_owned());
         // 17 significant digits determine an f64 uniquely.
         let (neg, digits, exp10) = split_decimal(s, 17).ok_or_else(err)?;
         if digits.is_empty() {
             return Ok(Self::ZERO);
+        }
+        if let Ok(x) = s.trim().parse::<f64>()
+            && x.is_normal()
+        {
+            return Ok(Self::from_f64(x));
         }
         let m: f64 = digits.parse().map_err(|_| err())?;
         let v = Self::from_f64(m) * Self::from_f64(10.0).powi(exp10);
@@ -452,6 +458,11 @@ mod tests {
             ) < 1e-15
         );
         assert_eq!(fe("+2.5E3").to_f64(), 2500.0);
+        // In the f64 range parsing is correctly rounded, so Display prints the literal back.
+        for lit in ["1e300", "1e-300", "3.3e-15", "0.1"] {
+            assert_eq!(fe(lit).to_f64(), lit.parse::<f64>().unwrap(), "{lit}");
+        }
+        assert_eq!(fe("1e300").to_string(), "1e300");
         for bad in ["", "e5", ".", "1.2.3", "abc", "1e", "--1"] {
             assert!(bad.parse::<FloatExp>().is_err(), "{bad:?}");
         }

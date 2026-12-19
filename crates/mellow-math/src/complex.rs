@@ -1,9 +1,60 @@
-//! Complex numbers over [`FloatExp`] and over any [`BigFloat`], with just the operations the
+//! Complex numbers over `f64`, [`FloatExp`] and any [`BigFloat`], with just the operations the
 //! Mandelbrot iteration needs.
 
 use std::ops::{Add, Mul, Neg, Sub};
 
 use crate::{BigFloat, FloatExp};
+
+/// A complex number with `f64` parts (reference orbits and perturbation deltas in the `f64`
+/// range).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct F64Complex {
+    /// Real part.
+    pub re: f64,
+    /// Imaginary part.
+    pub im: f64,
+}
+
+impl F64Complex {
+    /// The value 0.
+    pub const ZERO: Self = Self { re: 0.0, im: 0.0 };
+
+    /// `re + im·i`.
+    #[must_use]
+    pub fn new(re: f64, im: f64) -> Self {
+        Self { re, im }
+    }
+
+    /// `|self|²`.
+    #[must_use]
+    pub fn norm_sqr(self) -> f64 {
+        self.re * self.re + self.im * self.im
+    }
+}
+
+impl Add for F64Complex {
+    type Output = Self;
+    fn add(self, rhs: Self) -> Self {
+        Self::new(self.re + rhs.re, self.im + rhs.im)
+    }
+}
+
+impl Mul for F64Complex {
+    type Output = Self;
+    fn mul(self, rhs: Self) -> Self {
+        Self::new(
+            self.re * rhs.re - self.im * rhs.im,
+            self.re * rhs.im + self.im * rhs.re,
+        )
+    }
+}
+
+impl From<FloatExpComplex> for F64Complex {
+    /// Rounds both parts to `f64` (saturating, see [`FloatExp::to_f64`]).
+    fn from(z: FloatExpComplex) -> Self {
+        Self::new(z.re.to_f64(), z.im.to_f64())
+    }
+}
 
 /// A complex number with [`FloatExp`] parts (extended-range perturbation deltas).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -174,6 +225,17 @@ mod tests {
         assert_eq!((-a).to_f64(), (-0.5, 1.25));
         assert_eq!(a.norm_sqr().to_f64(), 0.25 + 1.5625);
         assert_eq!(a.scale(FloatExp::from_f64(4.0)).to_f64(), (2.0, -5.0));
+    }
+
+    #[test]
+    fn f64_complex_ops() {
+        let a = F64Complex::new(0.5, -1.25);
+        let b = F64Complex::new(-2.0, 0.75);
+        assert_eq!(a + b, F64Complex::new(-1.5, -0.5));
+        assert_eq!(a * b, F64Complex::new(-1.0 + 0.9375, 0.375 + 2.5));
+        assert_eq!(a.norm_sqr(), 0.25 + 1.5625);
+        let deep = FloatExpComplex::new("1e-400".parse().unwrap(), FloatExp::from_f64(3.0));
+        assert_eq!(F64Complex::from(deep), F64Complex::new(0.0, 3.0));
     }
 
     #[test]

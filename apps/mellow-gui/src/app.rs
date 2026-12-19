@@ -2,11 +2,12 @@
 //! overlay. Rendering happens on the [`Worker`] thread; this module only handles input and
 //! display, so the UI never blocks.
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use eframe::egui;
 use mellow_gpu::GpuContext;
-use mellow_render::View;
+use mellow_render::{MaxIter, RenderStats, Scene, View, format_big};
 
 use crate::worker::{RenderRequest, RenderResult, Worker};
 
@@ -19,6 +20,10 @@ const DEFAULT_MAX_ITER: u32 = 1000;
 /// Range of the logarithmic max-iteration slider. It must cover the automatic range: egui
 /// clamps the bound value whenever the slider is shown, even when disabled.
 const MAX_ITER_RANGE: std::ops::RangeInclusive<u32> = 100..=mellow_render::AUTO_MAX_ITER_MAX;
+/// Scene file the save/load buttons start with.
+const DEFAULT_SCENE_PATH: &str = "scenes/user/scene.toml";
+/// Significant digits of the center shown in the overlay.
+const OVERLAY_DIGITS: usize = 20;
 
 /// Render resolution relative to the screen's physical pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +59,7 @@ struct Shown {
     generation: u64,
     view: View,
     max_iter: u32,
+    stats: RenderStats,
     elapsed: Duration,
 }
 
@@ -71,6 +77,12 @@ pub struct MellowApp {
     /// What was last requested, so unchanged frames send nothing.
     requested: Option<(View, u32)>,
     shown: Option<Shown>,
+    /// Path in the scene save/load field.
+    scene_path: String,
+    /// Result of the last save or load, shown under the buttons.
+    scene_status: String,
+    /// Scene file from the command line, loaded on the first frame.
+    pending_scene: Option<String>,
     /// eframe's device, shared for the GPU backend (Phase 3).
     _gpu: Option<GpuContext>,
     /// Adapter name and backend, for the side panel.
@@ -78,8 +90,9 @@ pub struct MellowApp {
 }
 
 impl MellowApp {
-    /// Creates the app and starts its render thread.
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    /// Creates the app and starts its render thread. `scene` is a scene file to open on the
+    /// first frame.
+    pub fn new(cc: &eframe::CreationContext<'_>, scene: Option<String>) -> Self {
         // Share eframe's wgpu device with the renderer.
         let gpu = cc.wgpu_render_state.as_ref().map(|rs| {
             GpuContext::from_parts(rs.adapter.clone(), rs.device.clone(), rs.queue.clone())
@@ -101,6 +114,9 @@ impl MellowApp {
             generation: 0,
             requested: None,
             shown: None,
+            scene_path: DEFAULT_SCENE_PATH.to_owned(),
+            scene_status: String::new(),
+            pending_scene: scene,
             _gpu: gpu,
             gpu_label,
         }
@@ -113,6 +129,53 @@ impl MellowApp {
         if self.auto_iter {
             self.max_iter = DEFAULT_MAX_ITER;
         }
+    }
+
+    /// The current view and iteration setting as a scene.
+    fn scene(&self) -> Scene {
+        let max_iter = if self.auto_iter {
+            MaxIter::Auto
+        } else {
+            MaxIter::Fixed(self.max_iter)
+        };
+        Scene::new(self.view.clone(), max_iter)
+    }
+
+    /// Writes the current scene to `scene_path`.
+    fn save_scene(&mut self) {
+        let path = PathBuf::from(self.scene_path.trim());
+        self.scene_status = match self.scene().save(&path) {
+            Ok(()) => format!("saved {}", path.display()),
+            Err(e) => format!("save failed: {e}"),
+        };
+        log::info!("{}", self.scene_status);
+    }
+
+    /// Loads `scene_path`: its region (center and zoom) at the current window size, and its
+    /// iteration setting.
+    fn load_scene(&mut self) {
+        let path = PathBuf::from(self.scene_path.trim());
+        self.scene_status = match Scene::load(&path) {
+            Ok(scene) => {
+                // The zoom fixes the visible height, so the region is the same at any size.
+                self.view = View::new(
+                    scene.view.center,
+                    scene.view.zoom,
+                    self.view.width,
+                    self.view.height,
+                );
+                match scene.max_iter {
+                    MaxIter::Fixed(n) => {
+                        self.auto_iter = false;
+                        self.max_iter = n;
+                    }
+                    MaxIter::Auto => self.auto_iter = true,
+                }
+                format!("loaded {}", path.display())
+            }
+            Err(e) => format!("load failed: {e}"),
+        };
+        log::info!("{}", self.scene_status);
     }
 
     /// Takes the newest finished frame from the worker, if it is newer than the one shown.
@@ -133,12 +196,18 @@ impl MellowApp {
             max_iter,
             suggested_max_iter,
             rgba,
+            stats,
             elapsed,
         } = result;
         log::debug!(
-            "frame {generation}: {}x{}, {max_iter} iter (suggested {suggested_max_iter}), {:.0} ms",
+            "frame {generation}: {}x{}, zoom {:.3}, {}, {max_iter} iter (suggested \
+             {suggested_max_iter}), reference {} in {:.0} ms, total {:.0} ms",
             view.width,
             view.height,
+            view.zoom,
+            stats.tier,
+            stats.reference_len,
+            stats.reference_time.as_secs_f64() * 1e3,
             elapsed.as_secs_f64() * 1e3
         );
         // Only a frame rendered with the current limit may move it, so one suggestion is applied
@@ -161,20 +230,21 @@ impl MellowApp {
             generation,
             view,
             max_iter,
+            stats,
             elapsed,
         });
     }
 
     /// Sends a request if the view or the iteration limit changed since the last one.
     fn request_if_changed(&mut self) {
-        let wanted = (self.view, self.max_iter);
-        if self.requested == Some(wanted) {
+        let wanted = (self.view.clone(), self.max_iter);
+        if self.requested.as_ref() == Some(&wanted) {
             return;
         }
         self.generation += 1;
         self.worker.request(RenderRequest {
             generation: self.generation,
-            view: self.view,
+            view: self.view.clone(),
             max_iter: self.max_iter,
         });
         self.requested = Some(wanted);
@@ -201,10 +271,24 @@ impl MellowApp {
             self.reset();
         }
         ui.separator();
+        ui.label("Scene file");
+        ui.text_edit_singleline(&mut self.scene_path);
+        ui.horizontal(|ui| {
+            if ui.button("Save").clicked() {
+                self.save_scene();
+            }
+            if ui.button("Load").clicked() {
+                self.load_scene();
+            }
+        });
+        if !self.scene_status.is_empty() {
+            ui.small(&self.scene_status);
+        }
+        ui.separator();
         ui.small("Scroll: zoom at cursor\nDrag: pan\n+ / −: zoom at center\nR: reset");
         ui.separator();
         ui.small(format!("GPU: {}", self.gpu_label));
-        ui.small("Renderer: CPU, direct f64 + interior checks, 1 thread");
+        ui.small("Renderer: CPU, 1 thread; direct f64 or perturbation by depth");
     }
 
     /// Handles mouse and keyboard navigation on the image area.
@@ -284,9 +368,9 @@ impl MellowApp {
             .is_none_or(|s| s.generation < self.generation);
         let v = &self.view;
         let mut lines = vec![
-            format!("re   {}", fmt_significant(v.center_re, 17)),
-            format!("im   {}", fmt_significant(v.center_im, 17)),
-            format!("zoom {:.3e}", v.zoom),
+            format!("re   {}", format_big(&v.center.re, Some(OVERLAY_DIGITS))),
+            format!("im   {}", format_big(&v.center.im, Some(OVERLAY_DIGITS))),
+            format!("zoom {:.3}", v.zoom),
             format!(
                 "iter {}{}",
                 self.max_iter,
@@ -295,6 +379,20 @@ impl MellowApp {
             format!("size {} × {}", v.width, v.height),
         ];
         if let Some(s) = &self.shown {
+            lines.push(format!("tier {}", s.stats.tier.label()));
+            if s.stats.tier.is_perturbation() {
+                lines.push(format!(
+                    "ref  {} iterates{}, {} bits, {:.0} ms",
+                    s.stats.reference_len,
+                    if s.stats.reference_escaped {
+                        " (escaped)"
+                    } else {
+                        ""
+                    },
+                    s.stats.precision,
+                    s.stats.reference_time.as_secs_f64() * 1e3
+                ));
+            }
             lines.push(format!(
                 "time {:.0} ms (iter {})",
                 s.elapsed.as_secs_f64() * 1e3,
@@ -337,8 +435,15 @@ impl eframe::App for MellowApp {
             let px_per_point = f64::from(ui.pixels_per_point() * self.scale.factor());
 
             // The render size follows the panel size in (scaled) physical pixels.
-            self.view.width = ((f64::from(rect.width()) * px_per_point).round() as u32).max(1);
-            self.view.height = ((f64::from(rect.height()) * px_per_point).round() as u32).max(1);
+            self.view.set_size(
+                ((f64::from(rect.width()) * px_per_point).round() as u32).max(1),
+                ((f64::from(rect.height()) * px_per_point).round() as u32).max(1),
+            );
+            if let Some(path) = self.pending_scene.take() {
+                // Loaded once the window has its size, so the scene's region fills it.
+                self.scene_path = path;
+                self.load_scene();
+            }
 
             self.navigate(ui, &response, px_per_point);
             self.request_if_changed();
@@ -351,11 +456,13 @@ impl eframe::App for MellowApp {
 /// Where an image rendered for `shown` appears in the pixel coordinates of `current`, clipped to
 /// `current`'s bounds: `(destination [x0, y0, x1, y1], texture uv [u0, v0, u1, v1])`. `None` if
 /// none of it is visible.
+///
+/// Works at any depth: the center offset is taken in full precision, the scale as a ratio.
 fn reproject(shown: &View, current: &View) -> Option<([f64; 4], [f64; 4])> {
-    let upp = current.units_per_pixel();
-    let ratio = shown.units_per_pixel() / upp;
-    let cx = 0.5 * f64::from(current.width) + (shown.center_re - current.center_re) / upp;
-    let cy = 0.5 * f64::from(current.height) - (shown.center_im - current.center_im) / upp;
+    let ratio = (shown.spacing() / current.spacing()).to_f64();
+    let (dx, dy) = current.pixel_offset_of(shown);
+    let cx = 0.5 * f64::from(current.width) + dx;
+    let cy = 0.5 * f64::from(current.height) - dy;
     let hw = 0.5 * f64::from(shown.width) * ratio;
     let hh = 0.5 * f64::from(shown.height) * ratio;
     let full = [cx - hw, cy - hh, cx + hw, cy + hh];
@@ -372,17 +479,6 @@ fn reproject(shown: &View, current: &View) -> Option<([f64; 4], [f64; 4])> {
     let u = |x: f64| (x - full[0]) / (full[2] - full[0]);
     let v = |y: f64| (y - full[1]) / (full[3] - full[1]);
     Some((dest, [u(dest[0]), v(dest[1]), u(dest[2]), v(dest[3])]))
-}
-
-/// Formats `x` in fixed notation with `digits` significant digits (for coordinates, where
-/// scientific notation would hide how deep the view is).
-fn fmt_significant(x: f64, digits: usize) -> String {
-    if x == 0.0 || !x.is_finite() {
-        return format!("{x}");
-    }
-    let magnitude = x.abs().log10().floor() as i64;
-    let decimals = usize::try_from(digits as i64 - 1 - magnitude).unwrap_or(0);
-    format!("{x:.decimals$}")
 }
 
 #[cfg(test)]
@@ -404,7 +500,7 @@ mod tests {
     #[test]
     fn reproject_follows_a_pan() {
         let shown = View::home(100, 50);
-        let mut current = shown;
+        let mut current = shown.clone();
         current.pan_pixels(10.0, -5.0);
         let (dest, uv) = reproject(&shown, &current).expect("visible");
         // Content moved right by 10 and up by 5; the left 0..10 strip and the bottom are empty.
@@ -415,7 +511,7 @@ mod tests {
     #[test]
     fn reproject_zoom_in_shows_the_middle() {
         let shown = View::home(100, 50);
-        let mut current = shown;
+        let mut current = shown.clone();
         current.zoom_at(50.0, 25.0, 2.0);
         let (dest, uv) = reproject(&shown, &current).expect("visible");
         assert!(close(dest, [0.0, 0.0, 100.0, 50.0]), "{dest:?}");
@@ -425,7 +521,7 @@ mod tests {
     #[test]
     fn reproject_zoom_out_shrinks_the_image() {
         let shown = View::home(100, 50);
-        let mut current = shown;
+        let mut current = shown.clone();
         current.zoom_at(50.0, 25.0, 0.5);
         let (dest, uv) = reproject(&shown, &current).expect("visible");
         assert!(close(dest, [25.0, 12.5, 75.0, 37.5]), "{dest:?}");
@@ -443,22 +539,40 @@ mod tests {
     }
 
     #[test]
-    fn reproject_off_screen_is_none() {
-        let shown = View::home(100, 50);
-        let mut current = shown;
-        current.pan_pixels(-150.0, 0.0);
-        assert!(reproject(&shown, &current).is_none());
+    fn reproject_works_at_depth() {
+        let zoom: mellow_math::FloatExp = "1e600".parse().unwrap();
+        let center = mellow_math::BigComplex::parse("0", "1", 64).unwrap();
+        let shown = View::new(center, zoom, 100, 50);
+        let mut current = shown.clone();
+        current.pan_pixels(10.0, -5.0);
+        let (dest, _) = reproject(&shown, &current).expect("visible");
+        assert!(close(dest, [10.0, 0.0, 100.0, 45.0]), "{dest:?}");
+        current.zoom_at(50.0, 25.0, 2.0);
+        assert!(reproject(&shown, &current).is_some());
     }
 
     #[test]
-    fn fmt_significant_counts_digits() {
-        assert_eq!(
-            fmt_significant(-0.743_643_887_037_158_7, 17),
-            "-0.74364388703715867"
-        );
-        assert_eq!(fmt_significant(1.5, 3), "1.50");
-        assert_eq!(fmt_significant(123.456, 4), "123.5");
-        assert_eq!(fmt_significant(12345.0, 3), "12345");
-        assert_eq!(fmt_significant(0.0, 17), "0");
+    fn scene_save_and_load_keep_the_region() {
+        let dir = std::env::temp_dir().join(format!("mellow-gui-{}", std::process::id()));
+        let path = dir.join("s.toml");
+        let mut view = View::home(64, 36);
+        view.zoom_at(10.0, 5.0, 1e30);
+        let scene = Scene::new(view.clone(), MaxIter::Fixed(321));
+        scene.save(&path).unwrap();
+        let loaded = Scene::load(&path).unwrap();
+        // Loaded into a window of another size, the region stays the same.
+        let resized = View::new(loaded.view.center, loaded.view.zoom, 128, 72);
+        let (dest, _) = reproject(&view, &resized).expect("visible");
+        assert!(close(dest, [0.0, 0.0, 128.0, 72.0]), "{dest:?}");
+        assert_eq!(loaded.max_iter, MaxIter::Fixed(321));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn reproject_off_screen_is_none() {
+        let shown = View::home(100, 50);
+        let mut current = shown.clone();
+        current.pan_pixels(-150.0, 0.0);
+        assert!(reproject(&shown, &current).is_none());
     }
 }

@@ -1,0 +1,9 @@
+description = "c = i at depth 1e-288: pixel spacing 4.2e-291, just below the f64/FloatExp threshold (1e-290). Both delta types must match ground truth."
+source = "exact; tier boundary test"
+center_re = "0"
+center_im = "1"
+zoom = "1e288"
+width = 1280
+height = 720
+max_iter = 2000
+palette = "default"

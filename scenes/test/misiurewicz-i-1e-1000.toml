@@ -1,0 +1,9 @@
+description = "c = i at depth 1e-1000 (about 3400-bit center). FloatExp deltas."
+source = "exact"
+center_re = "0"
+center_im = "1"
+zoom = "1e1000"
+width = 1280
+height = 720
+max_iter = 5000
+palette = "default"

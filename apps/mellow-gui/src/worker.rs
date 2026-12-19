@@ -11,11 +11,12 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use mellow_render::{
-    CosinePalette, DirectKernel, View, colorize, render_cpu_cancellable, suggest_max_iter,
+    CosinePalette, RenderOptions, RenderStats, View, colorize, render_cpu_cancellable,
+    suggest_max_iter,
 };
 
 /// One frame to render.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RenderRequest {
     /// Increases with every request; a result carries the generation it was rendered for.
     pub generation: u64,
@@ -38,7 +39,9 @@ pub struct RenderResult {
     pub suggested_max_iter: u32,
     /// Tightly packed RGBA8 rows, top row first.
     pub rgba: Vec<u8>,
-    /// Wall time spent iterating and coloring.
+    /// Tier and reference orbit used.
+    pub stats: RenderStats,
+    /// Wall time spent on the reference orbit, iterating and coloring.
     pub elapsed: Duration,
 }
 
@@ -124,16 +127,17 @@ fn render(request: RenderRequest, latest: &AtomicU64) -> Option<RenderResult> {
     let field = render_cpu_cancellable(
         &request.view,
         request.max_iter,
-        DirectKernel::Checked,
+        RenderOptions::default(),
         superseded,
     )?;
     let rgba = colorize(&field, &CosinePalette::DEFAULT);
     Some(RenderResult {
         generation: request.generation,
-        view: request.view,
-        max_iter: request.max_iter,
         suggested_max_iter: suggest_max_iter(&field),
         rgba,
+        stats: field.stats,
+        view: request.view,
+        max_iter: request.max_iter,
         elapsed: start.elapsed(),
     })
 }
@@ -173,6 +177,7 @@ mod tests {
         let result = wait(&worker);
         assert_eq!(result.generation, 1);
         assert_eq!(result.view, View::home(16, 9));
+        assert_eq!(result.stats.tier, mellow_render::Tier::Direct);
         assert_eq!(result.rgba.len(), 16 * 9 * 4);
         assert!(result.suggested_max_iter >= mellow_render::AUTO_MAX_ITER_MIN);
         assert_eq!(notified.load(Ordering::Relaxed), 1);
@@ -208,6 +213,38 @@ mod tests {
             generation: 1,
             view: View::home(400, 400),
             max_iter: 1_000_000,
+        });
+        thread::sleep(Duration::from_millis(20));
+        let start = Instant::now();
+        drop(worker);
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn deep_requests_render_by_perturbation() {
+        let worker = Worker::spawn(|| {});
+        let zoom: mellow_math::FloatExp = "1e400".parse().unwrap();
+        let center = mellow_math::BigComplex::parse("0", "1", 64).unwrap();
+        worker.request(RenderRequest {
+            generation: 1,
+            view: View::new(center, zoom, 8, 6),
+            max_iter: 2000,
+        });
+        let result = wait(&worker);
+        assert_eq!(result.stats.tier, mellow_render::Tier::PerturbFloatExp);
+        assert_eq!(result.stats.reference_len, 2001);
+    }
+
+    #[test]
+    fn drop_cancels_a_long_reference_orbit() {
+        let worker = Worker::spawn(|| {});
+        // c = 0 never escapes: the reference alone would take minutes at 1e9 iterations.
+        let zoom: mellow_math::FloatExp = "1e100".parse().unwrap();
+        let center = mellow_math::BigComplex::parse("0", "0", 64).unwrap();
+        worker.request(RenderRequest {
+            generation: 1,
+            view: View::new(center, zoom, 8, 6),
+            max_iter: 1_000_000_000,
         });
         thread::sleep(Duration::from_millis(20));
         let start = Instant::now();

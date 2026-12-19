@@ -1,0 +1,9 @@
+description = "P at depth 1e-30: rings around a deep minibrot, iteration counts ~30000-65000. f64 deltas."
+source = "Center (33 digits) of the Mandelbrot zoom image sequence used on Wikipedia, https://en.wikipedia.org/wiki/Mandelbrot_set"
+center_re = "-0.743643887037158704752191506114774"
+center_im = "0.131825904205311970493132056385139"
+zoom = "1e30"
+width = 1280
+height = 720
+max_iter = 70000
+palette = "default"

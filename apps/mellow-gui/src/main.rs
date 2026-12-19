@@ -1,4 +1,6 @@
 //! Mellow Sim 2.0: interactive deep-zoom explorer.
+//!
+//! Usage: `mellow-gui [SCENE.toml]` opens the scene file if one is given.
 
 mod app;
 mod worker;
@@ -14,6 +16,7 @@ const DEFAULT_LOG_FILTER: &str = "info,wgpu_hal=error,wgpu_core=warn,naga=warn";
 fn main() -> eframe::Result {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(DEFAULT_LOG_FILTER))
         .init();
+    let scene = std::env::args().nth(1);
 
     // Same adapter choice and device settings as the headless renderer.
     let wgpu_setup = WgpuSetupCreateNew {
@@ -38,6 +41,6 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "Mellow Sim 2.0",
         options,
-        Box::new(|cc| Ok(Box::new(app::MellowApp::new(cc)))),
+        Box::new(|cc| Ok(Box::new(app::MellowApp::new(cc, scene)))),
     )
 }

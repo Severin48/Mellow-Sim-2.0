@@ -8,13 +8,12 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 use mellow_gpu::{AdapterReport, GpuContext, wgpu};
+use mellow_math::{Big, BigComplex, BigFloat, FloatExp};
 use mellow_render::{
-    AUTO_MAX_ITER_MIN, CosinePalette, DirectKernel, Field, View, colorize, render_cpu_cancellable,
-    suggest_max_iter,
+    AUTO_MAX_ITER_MIN, CosinePalette, DirectKernel, Field, MAX_SIDE, MaxIter, RenderOptions, Scene,
+    Tier, View, colorize, format_big, render_cpu_cancellable, suggest_max_iter, tidy_decimal,
 };
 
-/// Largest accepted image side, to catch typos before a huge allocation.
-const MAX_SIDE: u32 = 32_768;
 /// Longest side of the preview that `--max-iter auto` iterates on before the final render.
 const AUTO_PREVIEW_SIDE: u32 = 320;
 /// Most preview renders `--max-iter auto` runs before it settles.
@@ -31,37 +30,42 @@ struct Cli {
 enum Command {
     /// List GPU adapters and the device the renderer would use.
     Gpu,
-    /// Render a still image to PNG (single-threaded CPU, direct f64 with interior checks).
+    /// Render a still image to PNG (single-threaded CPU; direct f64 or perturbation by depth).
     Render(RenderArgs),
 }
 
 #[derive(Debug, Args)]
 struct RenderArgs {
-    /// View center as RE,IM. For a negative real part write `--center=-0.75,0`.
-    #[arg(long, value_parser = parse_center, allow_hyphen_values = true, default_value = "-0.75,0")]
-    center: (f64, f64),
-    /// Magnification relative to the home view (1 = 3.0 units tall).
-    #[arg(long, value_parser = parse_zoom, default_value = "1")]
-    zoom: f64,
-    /// Image size as WIDTHxHEIGHT.
-    #[arg(long, value_parser = parse_size, default_value = "1280x720")]
-    size: (u32, u32),
+    /// Scene file (TOML) to render. The flags below override its values.
+    #[arg(long)]
+    scene: Option<PathBuf>,
+    /// View center as RE,IM decimals of any length. For a negative real part write
+    /// `--center=-0.75,0`. Default: the scene's, else -0.75,0.
+    #[arg(long, value_parser = parse_center, allow_hyphen_values = true)]
+    center: Option<(String, String)>,
+    /// Magnification relative to the home view (1 = 3.0 units tall), e.g. `1e1000`.
+    /// Default: the scene's, else 1.
+    #[arg(long, value_parser = parse_zoom)]
+    zoom: Option<FloatExp>,
+    /// Image size as WIDTHxHEIGHT. Default: the scene's, else 1280x720.
+    #[arg(long, value_parser = parse_size)]
+    size: Option<(u32, u32)>,
     /// Maximum iterations per pixel, or `auto` to pick it from preview renders.
-    #[arg(long, value_parser = parse_max_iter, default_value = "1000")]
-    max_iter: MaxIter,
-    /// Use the plain Phase 1 loop without interior checks (for comparisons).
+    /// Default: the scene's, else 1000.
+    #[arg(long)]
+    max_iter: Option<MaxIter>,
+    /// Force an iteration method (`direct`, `f64`, `floatexp`) instead of choosing by depth.
+    #[arg(long)]
+    tier: Option<Tier>,
+    /// Use the plain Phase 1 loop without interior checks in the direct tier (for comparisons).
     #[arg(long)]
     plain: bool,
     /// Output PNG path. Missing parent directories are created.
     #[arg(short, long, default_value = "output/render.png")]
     output: PathBuf,
-}
-
-/// The `--max-iter` value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MaxIter {
-    Fixed(u32),
-    Auto,
+    /// Also save the rendered scene (after the overrides) to this TOML file.
+    #[arg(long)]
+    save_scene: Option<PathBuf>,
 }
 
 fn main() -> Result<()> {
@@ -94,26 +98,53 @@ fn gpu_info() -> Result<()> {
     Ok(())
 }
 
-fn render(args: &RenderArgs) -> Result<()> {
-    let (width, height) = args.size;
-    let view = View {
-        center_re: args.center.0,
-        center_im: args.center.1,
-        zoom: args.zoom,
-        width,
-        height,
+/// The scene to render: the `--scene` file (or the home view), with the flags applied.
+fn build_scene(args: &RenderArgs) -> Result<Scene> {
+    let mut scene = match &args.scene {
+        Some(path) => Scene::load(path).with_context(|| format!("loading {}", path.display()))?,
+        None => Scene::new(View::home(1280, 720), MaxIter::Fixed(1000)),
     };
+    let (width, height) = args.size.unwrap_or((scene.view.width, scene.view.height));
+    let zoom = args.zoom.unwrap_or(scene.view.zoom);
+    let center = match &args.center {
+        Some((re, im)) => {
+            // Parse at the final view's precision (View::new would only round further).
+            let probe = View::new(BigComplex::zero(64), zoom, width, height);
+            BigComplex::<Big>::parse(re, im, probe.precision())?
+        }
+        None => scene.view.center.clone(),
+    };
+    scene.view = View::new(center, zoom, width, height);
+    if let Some(m) = args.max_iter {
+        scene.max_iter = m;
+    }
+    Ok(scene)
+}
 
-    let kernel = if args.plain {
-        DirectKernel::Plain
-    } else {
-        DirectKernel::Checked
+fn render(args: &RenderArgs) -> Result<()> {
+    let scene = build_scene(args)?;
+    let view = &scene.view;
+    let palette = CosinePalette::by_name(&scene.palette).unwrap_or_else(|| {
+        log::warn!("unknown palette `{}`, using the default", scene.palette);
+        CosinePalette::DEFAULT
+    });
+    let options = RenderOptions {
+        kernel: if args.plain {
+            DirectKernel::Plain
+        } else {
+            DirectKernel::Checked
+        },
+        // The previews of `--max-iter auto` have larger pixels: keep them on the same tier.
+        tier: Some(
+            args.tier
+                .unwrap_or_else(|| Tier::for_spacing(view.spacing())),
+        ),
     };
-    let max_iter = match args.max_iter {
+    let max_iter = match scene.max_iter {
         MaxIter::Fixed(n) => n,
         MaxIter::Auto => {
             let start = Instant::now();
-            let (n, rounds) = auto_max_iter(&view, kernel);
+            let (n, rounds) = auto_max_iter(view, options);
             println!(
                 "auto max_iter {n} after {rounds} preview renders ({:.1} ms)",
                 ms(start.elapsed())
@@ -123,11 +154,11 @@ fn render(args: &RenderArgs) -> Result<()> {
     };
 
     let start = Instant::now();
-    let field = render_field(&view, max_iter, kernel);
+    let field = render_field(view, max_iter, options);
     let iteration = start.elapsed();
 
     let start = Instant::now();
-    let rgba = colorize(&field, &CosinePalette::DEFAULT);
+    let rgba = colorize(&field, &palette);
     let coloring = start.elapsed();
 
     if let Some(dir) = args.output.parent().filter(|d| !d.as_os_str().is_empty()) {
@@ -137,8 +168,8 @@ fn render(args: &RenderArgs) -> Result<()> {
     image::save_buffer(
         &args.output,
         &rgba,
-        width,
-        height,
+        view.width,
+        view.height,
         image::ExtendedColorType::Rgba8,
     )
     .with_context(|| format!("cannot write {}", args.output.display()))?;
@@ -146,10 +177,31 @@ fn render(args: &RenderArgs) -> Result<()> {
     let (_, periodic, unresolved) = field.class_counts();
     #[allow(clippy::cast_precision_loss)] // percentages for display
     let pct = |n: usize| 100.0 * n as f64 / field.mu.len() as f64;
+    let st = &field.stats;
     println!(
-        "{width}x{height}, max_iter {max_iter}, {kernel:?} kernel, center ({:.17}, {:.17}), zoom {:e}",
-        view.center_re, view.center_im, view.zoom
+        "{}x{}, max_iter {max_iter}, zoom {}, center ({}, {}), {} bits",
+        view.width,
+        view.height,
+        tidy_decimal(&view.zoom.to_string()),
+        format_big(&view.center.re, Some(20)),
+        format_big(&view.center.im, Some(20)),
+        view.precision(),
     );
+    if st.tier.is_perturbation() {
+        println!(
+            "tier {}: reference {} iterates ({}) in {:.1} ms",
+            st.tier.label(),
+            st.reference_len,
+            if st.reference_escaped {
+                "escaped"
+            } else {
+                "bounded"
+            },
+            ms(st.reference_time),
+        );
+    } else {
+        println!("tier {}, {:?} kernel", st.tier.label(), options.kernel);
+    }
     println!(
         "iteration {:.1} ms, coloring {:.1} ms, interior {:.1}% ({:.1}% proven, {:.1}% hit max_iter)",
         ms(iteration),
@@ -159,28 +211,38 @@ fn render(args: &RenderArgs) -> Result<()> {
         pct(unresolved)
     );
     println!("wrote {}", args.output.display());
+    if let Some(path) = &args.save_scene {
+        scene
+            .save(path)
+            .with_context(|| format!("saving {}", path.display()))?;
+        println!("saved scene {}", path.display());
+    }
     Ok(())
 }
 
-fn render_field(view: &View, max_iter: u32, kernel: DirectKernel) -> Field {
-    render_cpu_cancellable(view, max_iter, kernel, || false)
+fn render_field(view: &View, max_iter: u32, options: RenderOptions) -> Field {
+    render_cpu_cancellable(view, max_iter, options, || false)
         .expect("a render that is never cancelled completes")
 }
 
 /// Picks the iteration limit for `view` by rendering a small preview of the same region and
 /// following [`suggest_max_iter`] until it settles. Returns the limit and the number of preview
 /// renders.
-fn auto_max_iter(view: &View, kernel: DirectKernel) -> (u32, u32) {
-    let mut preview = *view;
+fn auto_max_iter(view: &View, options: RenderOptions) -> (u32, u32) {
+    let mut preview = view.clone();
     let scale = f64::from(AUTO_PREVIEW_SIDE) / f64::from(view.width.max(view.height));
     if scale < 1.0 {
         // Same region (zoom fixes the visible height), fewer pixels.
-        preview.width = scale_side(view.width, scale);
-        preview.height = scale_side(view.height, scale);
+        preview = View::new(
+            view.center.clone(),
+            view.zoom,
+            scale_side(view.width, scale),
+            scale_side(view.height, scale),
+        );
     }
     let mut max_iter = AUTO_MAX_ITER_MIN;
     for round in 1..=AUTO_MAX_ROUNDS {
-        let next = suggest_max_iter(&render_field(&preview, max_iter, kernel));
+        let next = suggest_max_iter(&render_field(&preview, max_iter, options));
         if next == max_iter {
             return (max_iter, round);
         }
@@ -198,45 +260,20 @@ fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1e3
 }
 
-fn parse_center(s: &str) -> Result<(f64, f64), String> {
+fn parse_center(s: &str) -> Result<(String, String), String> {
     let (re, im) = s
         .split_once(',')
         .ok_or_else(|| format!("expected RE,IM (e.g. -0.75,0), got `{s}`"))?;
-    let parse = |part: &str, name: &str| -> Result<f64, String> {
-        let v: f64 = part
-            .trim()
-            .parse()
-            .map_err(|e| format!("{name} part `{part}`: {e}"))?;
-        if v.is_finite() {
-            Ok(v)
-        } else {
-            Err(format!("{name} part must be finite, got `{part}`"))
-        }
+    let check = |part: &str, name: &str| -> Result<String, String> {
+        Big::parse(part, 64).map_err(|e| format!("{name} part: {e}"))?;
+        Ok(part.trim().to_owned())
     };
-    Ok((parse(re, "real")?, parse(im, "imaginary")?))
+    Ok((check(re, "real")?, check(im, "imaginary")?))
 }
 
-fn parse_max_iter(s: &str) -> Result<MaxIter, String> {
-    if s.trim().eq_ignore_ascii_case("auto") {
-        return Ok(MaxIter::Auto);
-    }
-    let n: u32 = s
-        .trim()
-        .parse()
-        .map_err(|e| format!("expected a count or `auto`, got `{s}`: {e}"))?;
-    if (1..=Field::MAX_ITER_LIMIT).contains(&n) {
-        Ok(MaxIter::Fixed(n))
-    } else {
-        Err(format!(
-            "max iterations must be 1..={}, got {n}",
-            Field::MAX_ITER_LIMIT
-        ))
-    }
-}
-
-fn parse_zoom(s: &str) -> Result<f64, String> {
-    let z: f64 = s.trim().parse().map_err(|e| format!("`{s}`: {e}"))?;
-    if z.is_finite() && z > 0.0 {
+fn parse_zoom(s: &str) -> Result<FloatExp, String> {
+    let z: FloatExp = s.trim().parse().map_err(|e| format!("`{s}`: {e}"))?;
+    if z > FloatExp::ZERO && z.mantissa().is_finite() {
         Ok(z)
     } else {
         Err(format!("zoom must be a positive finite number, got `{s}`"))
@@ -265,10 +302,22 @@ fn parse_size(s: &str) -> Result<(u32, u32), String> {
 mod tests {
     use super::*;
 
+    fn args(list: &[&str]) -> RenderArgs {
+        let mut all = vec!["mellow", "render"];
+        all.extend(list);
+        match Cli::try_parse_from(all).unwrap().command {
+            Command::Render(args) => args,
+            Command::Gpu => panic!("expected render"),
+        }
+    }
+
     #[test]
-    fn center_parses_negative_and_scientific_values() {
-        assert_eq!(parse_center("-0.75,0"), Ok((-0.75, 0.0)));
-        assert_eq!(parse_center(" -1e-3 , 2.5 "), Ok((-1e-3, 2.5)));
+    fn center_parses_negative_long_and_scientific_values() {
+        let c = |re: &str, im: &str| Ok((re.to_owned(), im.to_owned()));
+        assert_eq!(parse_center("-0.75,0"), c("-0.75", "0"));
+        assert_eq!(parse_center(" -1e-3 , 2.5 "), c("-1e-3", "2.5"));
+        let long = "-0.743643887037158704752191506114774";
+        assert_eq!(parse_center(&format!("{long},1e-500")), c(long, "1e-500"));
         assert!(parse_center("-0.75").is_err());
         assert!(parse_center("a,0").is_err());
         assert!(parse_center("inf,0").is_err());
@@ -276,7 +325,8 @@ mod tests {
 
     #[test]
     fn zoom_must_be_positive_and_finite() {
-        assert_eq!(parse_zoom("1e12"), Ok(1e12));
+        assert_eq!(parse_zoom("1e12"), Ok(FloatExp::from_f64(1e12)));
+        assert!(parse_zoom("1e1000").unwrap().log2() > 3000.0);
         assert!(parse_zoom("0").is_err());
         assert!(parse_zoom("-2").is_err());
         assert!(parse_zoom("NaN").is_err());
@@ -293,9 +343,7 @@ mod tests {
 
     #[test]
     fn cli_accepts_render_flags() {
-        let cli = Cli::try_parse_from([
-            "mellow",
-            "render",
+        let a = args(&[
             "--center=-0.5,0.1",
             "--zoom",
             "2",
@@ -303,46 +351,62 @@ mod tests {
             "32x16",
             "--max-iter",
             "50",
+            "--tier",
+            "floatexp",
             "-o",
             "x.png",
-        ])
-        .unwrap();
-        let Command::Render(args) = cli.command else {
-            panic!("expected render")
-        };
-        assert_eq!(args.center, (-0.5, 0.1));
-        assert_eq!(args.size, (32, 16));
-        assert_eq!(args.max_iter, MaxIter::Fixed(50));
-        assert!(!args.plain);
+        ]);
+        assert_eq!(a.center, Some(("-0.5".into(), "0.1".into())));
+        assert_eq!(a.size, Some((32, 16)));
+        assert_eq!(a.max_iter, Some(MaxIter::Fixed(50)));
+        assert_eq!(a.tier, Some(Tier::PerturbFloatExp));
+        assert!(!a.plain);
         assert!(Cli::try_parse_from(["mellow", "render", "--max-iter", "0"]).is_err());
-        let cli =
-            Cli::try_parse_from(["mellow", "render", "--max-iter", "auto", "--plain"]).unwrap();
-        let Command::Render(args) = cli.command else {
-            panic!("expected render")
-        };
-        assert_eq!(args.max_iter, MaxIter::Auto);
-        assert!(args.plain);
+        assert!(Cli::try_parse_from(["mellow", "render", "--tier", "gpu"]).is_err());
+        let a = args(&["--max-iter", "auto", "--plain"]);
+        assert_eq!(a.max_iter, Some(MaxIter::Auto));
+        assert!(a.plain);
     }
 
     #[test]
-    fn max_iter_parses_counts_and_auto() {
-        assert_eq!(parse_max_iter("1000"), Ok(MaxIter::Fixed(1000)));
-        assert_eq!(parse_max_iter(" AUTO "), Ok(MaxIter::Auto));
-        assert!(parse_max_iter("0").is_err());
-        assert!(parse_max_iter("4294967295").is_err());
-        assert!(parse_max_iter("lots").is_err());
+    fn flags_override_the_scene() {
+        let dir = std::env::temp_dir().join(format!("mellow-cli-{}", std::process::id()));
+        let path = dir.join("s.toml");
+        let mut scene = Scene::new(View::from_f64(0.0, 1.0, 1e50, 64, 36), MaxIter::Auto);
+        scene.description = "test".into();
+        scene.save(&path).unwrap();
+        let p = path.to_str().unwrap();
+
+        let from_file = build_scene(&args(&["--scene", p])).unwrap();
+        assert_eq!(from_file.max_iter, MaxIter::Auto);
+        assert_eq!((from_file.view.width, from_file.view.height), (64, 36));
+        assert_eq!(from_file.description, "test");
+
+        let over = build_scene(&args(&["--scene", p, "--size", "8x4", "--max-iter", "9"])).unwrap();
+        assert_eq!((over.view.width, over.view.height), (8, 4));
+        assert_eq!(over.max_iter, MaxIter::Fixed(9));
+        assert_eq!(over.view.pixel_offset_of(&from_file.view), (0.0, 0.0));
+
+        let moved =
+            build_scene(&args(&["--scene", p, "--center=0,-1", "--zoom", "1e300"])).unwrap();
+        assert!(moved.view.center.im.to_f64() == -1.0 && moved.view.precision() > 1000);
+
+        let home = build_scene(&args(&[])).unwrap();
+        assert_eq!(home.view, View::home(1280, 720));
+        assert_eq!(home.max_iter, MaxIter::Fixed(1000));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn auto_max_iter_settles_on_a_preview() {
-        let view = View {
-            center_re: -0.743_643_887_037_158_7,
-            center_im: 0.131_825_904_205_311_97,
-            zoom: 1e4,
-            width: 1280,
-            height: 720,
-        };
-        let (n, rounds) = auto_max_iter(&view, DirectKernel::Checked);
+        let view = View::from_f64(
+            -0.743_643_887_037_158_7,
+            0.131_825_904_205_311_97,
+            1e4,
+            1280,
+            720,
+        );
+        let (n, rounds) = auto_max_iter(&view, RenderOptions::default());
         assert!(rounds < AUTO_MAX_ROUNDS, "did not settle");
         assert!((AUTO_MAX_ITER_MIN..=100_000).contains(&n), "{n}");
         assert_eq!(scale_side(720, 0.25), 180);

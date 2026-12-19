@@ -102,6 +102,15 @@ pub trait BigFloat:
     fn to_f64(&self) -> f64 {
         self.to_floatexp().to_f64()
     }
+
+    /// The exact value of `x` with a precision of `bits` (≥ 53 keeps it exact), at any
+    /// exponent. Used to move view centers by pixel offsets far below the `f64` range.
+    ///
+    /// # Panics
+    /// If `x` is not finite.
+    fn from_floatexp(x: FloatExp, bits: u32) -> Self {
+        Self::from_f64(x.mantissa(), bits).mul_pow2(x.exponent())
+    }
 }
 
 /// Error from [`BigFloat::parse`].
@@ -150,6 +159,16 @@ mod tests {
         assert!(B::with_precision(bits).is_zero());
         assert!(a.sub(&a).is_zero());
         assert!(a.precision() >= bits);
+        // Zeros keep their precision, so arithmetic on them stays at that precision.
+        let zero = B::parse("0", bits).unwrap();
+        assert!(zero.precision() >= bits && B::with_precision(bits).precision() >= bits);
+        assert!(a.sub(&a).precision() >= bits);
+        let tiny = B::from_f64(1.0, bits).mul_pow2(-200);
+        assert!(
+            !zero
+                .add(&B::from_floatexp(tiny.to_floatexp(), zero.precision()))
+                .is_zero()
+        );
 
         // Precision beyond f64: (1 + 2^-200)² − 1 = 2^-199 + 2^-400.
         let tiny = B::from_f64(1.0, bits).mul_pow2(-200);
@@ -187,6 +206,11 @@ mod tests {
         let back = B::parse(&pi.to_string(), 192).unwrap();
         let diff = back.sub(&pi).to_floatexp();
         assert!(diff.is_zero() || diff.log2() < -180.0, "{} vs {}", back, pi);
+
+        // from_floatexp is exact far below f64.
+        let x: FloatExp = "-1.25e-700".parse().unwrap();
+        assert_eq!(B::from_floatexp(x, 128).to_floatexp(), x);
+        assert!(B::from_floatexp(FloatExp::ZERO, 128).is_zero());
 
         // set_precision rounds.
         let mut p = pi.clone();

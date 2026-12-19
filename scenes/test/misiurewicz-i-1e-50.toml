@@ -1,0 +1,9 @@
+description = "c = i, a Misiurewicz point (preperiodic orbit i, -1+i, -i, -1+i, ...): exact in binary, detailed at every depth. f64 deltas."
+source = "exact (Misiurewicz point)"
+center_re = "0"
+center_im = "1"
+zoom = "1e50"
+width = 1280
+height = 720
+max_iter = 1000
+palette = "default"

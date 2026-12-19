@@ -30,14 +30,13 @@ fn consts() -> Consts {
 impl AstroFloat {
     /// Precision of a binary operation's result: the larger operand precision.
     fn prec2(&self, rhs: &Self) -> usize {
-        self.0
-            .precision()
-            .unwrap_or(64)
-            .max(rhs.0.precision().unwrap_or(64))
+        self.prec().max(rhs.prec())
     }
 
+    /// The allocated mantissa length. `astro_float::BigFloat::precision` counts only the
+    /// significant bits instead, which is 0 for zero (and an operation at precision 0 gives NaN).
     fn prec(&self) -> usize {
-        self.0.precision().unwrap_or(64)
+        self.0.mantissa_max_bit_len().unwrap_or(64).max(64)
     }
 }
 

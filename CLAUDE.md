@@ -18,12 +18,12 @@ A deep-zoom Mandelbrot explorer in Rust (wgpu compute + egui GUI). The design is
 | Crate | Role |
 |---|---|
 | `crates/mellow-math` | `FloatExp`, `BigFloat` trait (`Big` = astro-float, `DashuFloat` alt), complex types |
-| `crates/mellow-fractal` | Iteration math, reference orbits, BLA, CPU kernels (no GPU deps) |
+| `crates/mellow-fractal` | Iteration math, reference orbits, perturbation, ground truth, BLA (no GPU deps) |
 | `crates/mellow-gpu` | wgpu device/adapter selection (`select_adapter`, `device_descriptor`), compute pipelines |
-| `crates/mellow-render` | Scene/view model, render orchestration, coloring |
+| `crates/mellow-render` | View (BigFloat center), tiers, Scene TOML, CPU field render, coloring |
 | `crates/mellow-export` | PNG/EXR, ffmpeg video |
-| `apps/mellow-gui` | eframe app; shares the GPU device through `GpuContext::from_parts` |
-| `apps/mellow-cli` | Binary `mellow`: `gpu` (adapter report), `render` (PNG still, CPU; `--max-iter auto`, `--plain`) |
+| `apps/mellow-gui` | eframe app (`mellow-gui [SCENE.toml]`); shares the GPU device through `GpuContext::from_parts` |
+| `apps/mellow-cli` | Binary `mellow`: `gpu` (adapter report), `render` (PNG still, CPU; `--scene`, `--save-scene`, `--tier`, `--max-iter auto`, `--plain`) |
 
 Internal crates are listed commented out in the root `[workspace.dependencies]`. Uncomment one
 when it is first used (cargo warns about unused workspace dependencies).
@@ -35,6 +35,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 Render outputs go to `output/` (gitignored). Commit only when the user asks.
+Test locations are `scenes/test/*.toml`; `crates/mellow-render/tests/scenes_ground_truth.rs`
+checks each against BigFloat ground truth (~13 s, part of `cargo test`).
 Benchmarks: `cargo bench -p <crate> --bench <name> -- <criterion args>`. Without `--bench`, the
 criterion args reach the lib's test harness and fail.
 
@@ -51,3 +53,5 @@ criterion args reach the lib's test harness and fail.
   `RUST_LOG=info,mellow_gui=debug,wgpu_hal=error` logs every GUI frame (size, time): handy to
   check the GUI without seeing it.
 - Shells: PowerShell 5.1 (no `&&`) and Git Bash are both available.
+- `astro_float::BigFloat::precision()` counts *significant* bits (0 for zero). `AstroFloat`
+  uses `mantissa_max_bit_len` instead; an operation at precision 0 gives NaN.

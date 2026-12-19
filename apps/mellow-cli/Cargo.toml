@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 mellow-gpu.workspace = true
+mellow-math.workspace = true
 mellow-render.workspace = true
 anyhow.workspace = true
 clap.workspace = true

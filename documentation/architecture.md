@@ -103,10 +103,17 @@ The renderer picks a tier from the zoom depth. Approximate thresholds:
 
 | Pixel spacing | Method | Delta / pixel number type | Backend |
 |---|---|---|---|
-| > ~1e-6 | Direct iteration | f32 (GPU) / f64 (CPU) | GPU, CPU |
+| > 1e-7 | Direct iteration | f32 (GPU) / f64 (CPU) | GPU, CPU |
 | ~1e-6 … ~1e-30 | Perturbation | f32 deltas | GPU |
-| ~1e-6 … ~1e-300 | Perturbation | f64 deltas | CPU |
+| 1e-7 … 1e-290 | Perturbation | f64 deltas | CPU |
 | any deeper | Perturbation | **FloatExp** (f32 or f64 mantissa + i32 exponent) | GPU, CPU |
+
+The CPU thresholds are `DIRECT_MIN_SPACING` and `F64_DELTA_MIN_SPACING` in
+`mellow-render/src/tier.rs` (D14). Direct `f64` rounds relative to `|z|`, about
+`2⁻⁵³/spacing` pixels per step, and its error against ground truth grows about 10× per decade
+of zoom: worst `|Δμ|` 4e-3 at spacing 4e-8, 0.024 at 4e-9 (seahorse point, P2.3 `tier_survey`),
+so it stops at 1e-7 with a 5× margin. Perturbation rounds relative to `δz` and stays below
+`|Δμ|` 1e-5 at every depth tested.
 
 - **FloatExp** (extended range): a mantissa plus a separate integer exponent, normalized
   lazily. It lifts the f32 limit of 1e-38 and the f64 limit of 1e-308. Because BLA skips most
@@ -158,6 +165,19 @@ Compute one high-precision **reference orbit** `Z_n` at the reference point `C`.
 `Z_n` is rounded and stored in low precision (f32/f64, or FloatExp where needed) and uploaded
 to the GPU once per reference.
 
+**CPU implementation (P2.3).** `mellow_fractal::orbit::reference` iterates the view center at
+view precision and stores `Z_0 … Z_N` as both `F64Complex` and `FloatExpComplex` (N = escape
+index or `max_iter`). `mellow_fractal::perturb` is one generic loop over a small `Delta` trait
+(`F64Complex`, `FloatExpComplex`), computing `(2·Z + δz)·δz + δc` per step. Pixels get
+`δc = offset · spacing` from `View::pixel_delta`, never a BigFloat pixel coordinate. The
+reference is the view center; there are no interior checks in this loop yet, so interior
+pixels run to `max_iter`.
+
+**Accuracy.** Rounding in the loop acts like a shift of `c` by about `n · 2⁻⁵³ · d` pixels
+(`n` iterations, `d` pixels from the reference). That is invisible except for pixels whose
+orbit wanders chaotically for hundreds of iterations after leaving the reference; their μ is
+noise at the pixel scale (see the stability criterion in §8).
+
 ### 3.3 Rebasing (Zhuoran, 2021)
 
 Older approaches (Pauldelbrot's glitch criterion plus multiple references) detected and
@@ -170,6 +190,10 @@ if |Z_n + δz_n| < |δz_n|:      # the pixel orbit is closer to 0 than to the re
 
 The same move is applied when the pixel reaches the end of a reference orbit that escaped.
 This removes glitch detection and multi-reference bookkeeping.
+
+In `perturb` the test runs after the escape test of each step, and also at the last stored
+iterate of a bounded reference (`max_iter` reached), so a pixel can outlive its reference. The
+global iteration count keeps running; only the reference index restarts.
 
 ### 3.4 Bilinear approximation (BLA)
 
@@ -316,7 +340,9 @@ dialogs.
 
 **Coloring**
 - Smooth iteration with cyclic palettes. Iteration is log-scaled so the palette density
-  stays constant across depth. Optional histogram equalization.
+  stays constant across depth. Optional histogram equalization. Until Phase 4, `colorize`
+  measures μ from the field's smallest escaped μ: deep views have μ in the thousands but vary
+  by only tens across the image, which `ln(1 + μ)` alone squeezes into a flat color.
 - Palettes are gradients interpolated in **OKLab/OKLCH**, which avoids muddy RGB midpoints. A
   gradient editor and palette offset animation are included.
 - **Distance estimation** for crisp filaments and boundary glow.
@@ -355,8 +381,12 @@ a screenshot can be reopened as a location.
 
 ## 7. Data formats
 
-- **Scene file (TOML):** `center_re`/`center_im` as decimal strings, `zoom` as a string
-  (e.g. `"3.2e-1234"`), rotation, max_iter, formula, palette reference, and the effect stack.
+- **Scene file (TOML, D10):** `center_re`/`center_im` as decimal strings in full precision,
+  `zoom` as a string (magnification, e.g. `"3.2e1234"` for a visible height of about
+  1e-1234), `width`/`height`, `max_iter` (a count or `"auto"`), `palette` (a name), and free-text
+  `description`/`source`. Unknown keys are rejected. Later: rotation, formula, effect stack.
+  `mellow_render::Scene` (`load`/`save`/`from_toml`/`to_toml`); test locations live in
+  `scenes/test/`, named by depth and purpose.
 - **Palettes:** TOML gradient definitions in `scenes/palettes/`.
 - **Raw fields:** multi-channel EXR.
 - **Import:** Kalles Fraktaler `.kfr` locations (nice-to-have; gives access to many known deep
@@ -367,6 +397,13 @@ a screenshot can be reopened as a location.
 - **Ground truth:** a slow, direct `BigFloat` iteration of sample pixels is compared with the
   perturbation/BLA results (iteration counts equal on almost all pixels, within a tolerance).
   Optional mpmath scripts in `tools/` generate independent reference data.
+  `mellow_fractal::ground_truth` holds the criteria: ≥ 99.5% of *stable* samples agree in class
+  and iteration count ±1, `|Δμ|` < 0.01, at most 10% unstable. A sample is unstable when
+  shifting its point by 2⁻²⁰ pixel moves its ground truth beyond those limits (μ varies by more
+  than ~1e4 per pixel: chaotic orbits that no 53-bit method reproduces). Glitches spoil smooth,
+  stable regions, so they are still caught. `crates/mellow-render/tests/scenes_ground_truth.rs`
+  checks every `scenes/test` scene at full size (145 samples each) with every tier that
+  applies.
 - **Backend equivalence:** GPU output is compared with CPU output on the same scenes.
 - **Golden images:** small renders of `scenes/test/*` with a tolerant image diff.
 - **Benchmarks (criterion):** reference orbit speed per precision, BLA table build,
@@ -386,10 +423,11 @@ a screenshot can be reopened as a location.
 | D7 | ffmpeg as a subprocess, not linked | Decided |
 | D8 | Python only for optional offline tooling | Decided |
 | D9 | Arbitrary-precision backend: `astro-float` by default (`Big`); `dashu-float` kept for > 2048 bits and as a cross-check; no custom fixed-point for now (§3.1) | Decided (P2.2) |
-| D10 | TOML scene files | Proposed |
+| D10 | TOML scene files: decimal-string center and zoom, size, max_iter (count or `auto`), palette name, notes (§7) | Decided (P2.3) |
 | D11 | Prefer Vulkan (Windows/Linux) and Metal (macOS); shared adapter ranking for GUI and CLI | Decided |
 | D12 | wgpu version follows eframe's; bump both together | Decided |
 | D13 | GUI renders on a worker thread: newest request wins (generation counter), stale renders cancel cooperatively (per-pixel poll), the old frame is reprojected as a placeholder | Decided (Phase 1) |
+| D14 | CPU tiers by pixel spacing: direct f64 above 1e-7 (measured against ground truth, not the planned 1e-12), f64-delta perturbation above 1e-290, FloatExp below; one reference at the view center, rebasing, no glitch detection (§3.1–3.3) | Decided (P2.3) |
 
 ## 10. Open questions
 

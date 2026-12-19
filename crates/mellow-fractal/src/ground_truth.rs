@@ -14,6 +14,21 @@ pub const MATCH_MIN_AGREEMENT: f64 = 0.995;
 pub const MATCH_ITER_TOLERANCE: u32 = 1;
 /// Allowed `|Δμ|` on agreeing escaped samples.
 pub const MATCH_MAX_MU_DIFF: f64 = 0.01;
+/// A sample is *unstable* when moving its point by `2^STABILITY_SHIFT_LOG2` pixels (≈ 1e-6)
+/// changes the ground truth beyond the matching criteria, i.e. its μ varies by more than about
+/// 1e4 per pixel: noise at the pixel scale. Such pixels lie in chaotic regions where the orbit
+/// wanders near the boundary for hundreds of iterations and amplifies any rounding by 1e14 or
+/// more, so no 53-bit method reproduces them, and [`compare`] leaves them out. Glitches, by
+/// contrast, spoil smooth (stable) regions and are still caught.
+///
+/// The fast tiers' rounding acts like a shift of `c` (P2.3 measurements): perturbation about
+/// `n · 2⁻⁵³ · d` pixels (`n` iterations, `d` pixels from the reference; 1e-11 for `n` ≈ 2000,
+/// `d` ≈ 640), direct `f64` about `2⁻⁵³ · |c| / spacing` per step (3e-8 pixel at spacing 4e-9,
+/// where a 2⁻²⁴-pixel shift was too small for one seahorse sample).
+pub const STABILITY_SHIFT_LOG2: i32 = -20;
+/// Largest share of unstable samples for a comparison to count (more means the view is mostly
+/// noise at this resolution and the test proves little). The seahorse point at 1e-30 has 5.5%.
+pub const MATCH_MAX_UNSTABLE: f64 = 0.10;
 
 /// Iterates `z ← z² + c` from `z = 0` in the precision of `c` (set it with
 /// [`BigComplex::parse`] or [`BigFloat::set_precision`]) and reports the escape like
@@ -82,19 +97,89 @@ pub fn pixel_point<B: BigFloat>(
     // Half-integers: exact in f64.
     let dx = f64::from(x) + 0.5 - 0.5 * f64::from(width);
     let dy = 0.5 * f64::from(height) - (f64::from(y) + 0.5);
-    let to_big = |v: FloatExp| B::from_f64(v.mantissa(), bits).mul_pow2(v.exponent());
     BigComplex::new(
-        center.re.add(&to_big(FloatExp::from_f64(dx) * spacing)),
-        center.im.add(&to_big(FloatExp::from_f64(dy) * spacing)),
+        center
+            .re
+            .add(&B::from_floatexp(FloatExp::from_f64(dx) * spacing, bits)),
+        center
+            .im
+            .add(&B::from_floatexp(FloatExp::from_f64(dy) * spacing, bits)),
     )
+}
+
+/// The ground truth of one sample point.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TruthSample {
+    /// The escape of the point itself.
+    pub escape: Escape,
+    /// `false` if shifting the point by `2^STABILITY_SHIFT_LOG2` pixels changes the escape
+    /// beyond the matching criteria (see [`STABILITY_SHIFT_LOG2`]).
+    pub stable: bool,
+}
+
+/// Ground truth for the point `c` of a pixel of size `spacing`: [`iterate`] at `c`, and at `c`
+/// shifted right by `2^STABILITY_SHIFT_LOG2 · spacing` to judge its stability. `c` needs
+/// about 20 bits beyond the pixel spacing for the shift to register; the view precision rule
+/// gives 64.
+#[must_use]
+pub fn truth_sample<B: BigFloat>(
+    c: &BigComplex<B>,
+    spacing: FloatExp,
+    max_iter: u32,
+) -> TruthSample {
+    let escape = iterate(c, max_iter);
+    let shift = B::from_floatexp(spacing.mul_pow2(STABILITY_SHIFT_LOG2), c.re.precision());
+    let shifted = BigComplex::new(c.re.add(&shift), c.im.clone());
+    TruthSample {
+        escape,
+        stable: agreement(&escape, &iterate(&shifted, max_iter)).is_some(),
+    }
+}
+
+/// Ground truth for `pixels` of a `width × height` view around `center` with pixel size
+/// `spacing` (see [`pixel_point`] and [`truth_sample`]).
+#[must_use]
+pub fn truth_samples<B: BigFloat>(
+    center: &BigComplex<B>,
+    spacing: FloatExp,
+    (width, height): (u32, u32),
+    pixels: &[(u32, u32)],
+    max_iter: u32,
+) -> Vec<TruthSample> {
+    pixels
+        .iter()
+        .map(|&px| {
+            truth_sample(
+                &pixel_point(center, spacing, width, height, px),
+                spacing,
+                max_iter,
+            )
+        })
+        .collect()
+}
+
+/// `Some(|Δμ|)` if `a` and `b` agree: same class and, for escapes, iteration counts within
+/// [`MATCH_ITER_TOLERANCE`] (`|Δμ|` is 0 for two interior results). [`Escape::Interior`] and
+/// [`Escape::Periodic`] are the same class.
+fn agreement(a: &Escape, b: &Escape) -> Option<f64> {
+    match (a, b) {
+        (Escape::Escaped { iter: i, mu: m }, Escape::Escaped { iter: j, mu: n }) => {
+            (i.abs_diff(*j) <= MATCH_ITER_TOLERANCE).then(|| (m - n).abs())
+        }
+        (Escape::Escaped { .. }, _) | (_, Escape::Escaped { .. }) => None,
+        _ => Some(0.0),
+    }
 }
 
 /// How well a fast tier's results agree with ground truth on the same samples.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MatchReport {
-    /// Number of samples compared.
+    /// Number of samples.
     pub samples: usize,
-    /// Samples with the same class and an iteration count within [`MATCH_ITER_TOLERANCE`].
+    /// Unstable samples (see [`STABILITY_SHIFT_LOG2`]), left out of the comparison.
+    pub unstable: usize,
+    /// Stable samples with the same class and an iteration count within
+    /// [`MATCH_ITER_TOLERANCE`].
     pub agreeing: usize,
     /// Largest `|Δμ|` over agreeing escaped samples (0 if there are none).
     pub max_mu_diff: f64,
@@ -103,53 +188,54 @@ pub struct MatchReport {
 }
 
 impl MatchReport {
-    /// Share of agreeing samples (1 for an empty comparison).
+    /// Share of agreeing samples among the stable ones (1 if there are none).
     #[must_use]
     pub fn agreement(&self) -> f64 {
-        if self.samples == 0 {
-            return 1.0;
-        }
-        // Sample counts are small; no precision is lost.
-        #[allow(clippy::cast_precision_loss)]
-        let share = self.agreeing as f64 / self.samples as f64;
-        share
+        share(self.agreeing, self.samples - self.unstable, 1.0)
     }
 
-    /// `true` if the tier matches: enough agreement and a small `|Δμ|`.
+    /// `true` if the tier matches: enough agreement, a small `|Δμ|`, and few unstable samples.
     #[must_use]
     pub fn passes(&self) -> bool {
-        self.agreement() >= MATCH_MIN_AGREEMENT && self.max_mu_diff < MATCH_MAX_MU_DIFF
+        self.agreement() >= MATCH_MIN_AGREEMENT
+            && self.max_mu_diff < MATCH_MAX_MU_DIFF
+            && share(self.unstable, self.samples, 0.0) <= MATCH_MAX_UNSTABLE
     }
 }
 
-/// Compares `tested` with ground truth `truth` sample by sample. [`Escape::Interior`] and
-/// [`Escape::Periodic`] are the same class.
+/// `part / whole`, or `empty` when `whole` is 0.
+fn share(part: usize, whole: usize, empty: f64) -> f64 {
+    if whole == 0 {
+        return empty;
+    }
+    // Sample counts are small; no precision is lost.
+    #[allow(clippy::cast_precision_loss)]
+    let s = part as f64 / whole as f64;
+    s
+}
+
+/// Compares `tested` with ground truth `truth` sample by sample, skipping unstable samples.
 ///
 /// # Panics
 /// If the slices differ in length.
 #[must_use]
-pub fn compare(truth: &[Escape], tested: &[Escape]) -> MatchReport {
+pub fn compare(truth: &[TruthSample], tested: &[Escape]) -> MatchReport {
     assert_eq!(truth.len(), tested.len(), "sample counts differ");
     let mut report = MatchReport {
         samples: truth.len(),
+        unstable: 0,
         agreeing: 0,
         max_mu_diff: 0.0,
         disagreeing: Vec::new(),
     };
     for (i, (t, x)) in truth.iter().zip(tested).enumerate() {
-        let agrees = match (t, x) {
-            (Escape::Escaped { iter: a, mu: ma }, Escape::Escaped { iter: b, mu: mb }) => {
-                let ok = a.abs_diff(*b) <= MATCH_ITER_TOLERANCE;
-                if ok {
-                    report.max_mu_diff = report.max_mu_diff.max((ma - mb).abs());
-                }
-                ok
-            }
-            (Escape::Escaped { .. }, _) | (_, Escape::Escaped { .. }) => false,
-            _ => true,
-        };
-        if agrees {
+        if !t.stable {
+            report.unstable += 1;
+            continue;
+        }
+        if let Some(d) = agreement(&t.escape, x) {
             report.agreeing += 1;
+            report.max_mu_diff = report.max_mu_diff.max(d);
         } else {
             report.disagreeing.push(i);
         }
@@ -178,7 +264,7 @@ mod tests {
         let mut fast = Vec::new();
         for &px in &pixels {
             let c = pixel_point(&center, spacing, w, h, px);
-            truth.push(iterate(&c, 1000));
+            truth.push(truth_sample(&c, spacing, 1000));
             let (re, im) = c.to_floatexp().to_f64();
             fast.push(escape_time(re, im, 1000));
         }
@@ -187,7 +273,10 @@ mod tests {
         // f64 rounding, amplified along orbits near the boundary, moves μ by about 1e-6 here:
         // far below the 0.01 criterion.
         assert!(report.max_mu_diff < 1e-4, "{report:?}");
-        assert!(truth.iter().any(|e| e.is_interior()) && truth.iter().any(|e| !e.is_interior()));
+        assert!(truth.iter().any(|t| t.escape.is_interior()));
+        assert!(truth.iter().any(|t| !t.escape.is_interior()));
+        // One sample sits on a filament where μ moves by > 0.01 within 1e-6 pixel.
+        assert!(report.unstable <= 1, "{report:?}");
     }
 
     #[test]
@@ -256,7 +345,16 @@ mod tests {
     #[test]
     fn compare_rules() {
         let esc = |iter, mu| Escape::Escaped { iter, mu };
-        let truth = [esc(10, 10.5), esc(20, 20.2), Escape::Interior, esc(5, 5.0)];
+        let stable = |escape| TruthSample {
+            escape,
+            stable: true,
+        };
+        let truth = [
+            stable(esc(10, 10.5)),
+            stable(esc(20, 20.2)),
+            stable(Escape::Interior),
+            stable(esc(5, 5.0)),
+        ];
         let tested = [
             esc(11, 10.505),
             esc(20, 20.2),
@@ -265,13 +363,44 @@ mod tests {
         ];
         let r = compare(&truth, &tested);
         assert_eq!(
-            (r.samples, r.agreeing, r.disagreeing.clone()),
-            (4, 3, vec![3])
+            (r.samples, r.agreeing, r.unstable, r.disagreeing.clone()),
+            (4, 3, 0, vec![3])
         );
         assert!((r.max_mu_diff - 0.005).abs() < 1e-12);
         assert!(!r.passes());
-        assert!(compare(&truth, &truth).passes());
+        let escapes: Vec<Escape> = truth.iter().map(|t| t.escape).collect();
+        assert!(compare(&truth, &escapes).passes());
         assert!(compare(&[], &[]).passes());
+
+        // An unstable sample is skipped, but too many of them fail the comparison.
+        let mut shaky = truth;
+        shaky[3].stable = false;
+        let r = compare(&shaky, &tested);
+        assert_eq!((r.agreeing, r.unstable), (3, 1));
+        assert!((r.agreement() - 1.0).abs() < 1e-12);
+        assert!(!r.passes(), "1 of 4 unstable is above the limit");
+        const { assert!(MATCH_MAX_UNSTABLE < 0.25) };
+        let mut many = vec![stable(esc(5, 5.0)); 100];
+        many[0].stable = false;
+        let tested = vec![esc(5, 5.0); 100];
+        assert!(compare(&many, &tested).passes());
+    }
+
+    #[test]
+    fn chaotic_sample_is_unstable() {
+        // Sample 64 of the default grid of a 64×36 view at spacing 1e-20 around P: its orbit
+        // lingers ~900 iterations near the boundary after leaving the reference, and a shift
+        // of 2^-20 pixel changes μ by far more than 0.01. A smooth neighbor stays stable.
+        let s: FloatExp = "1e-20".parse().unwrap();
+        let center = point(
+            "-0.743643887037158704752191506114774",
+            "0.131825904205311970493132056385139",
+            192,
+        );
+        let px = default_sample_pixels(64, 36);
+        let t = truth_samples(&center, s, (64, 36), &[px[64], px[0]], 20_000);
+        assert!(!t[0].stable, "{t:?}");
+        assert!(t[1].stable, "{t:?}");
     }
 
     /// Timing of the P2.2 verify item. Run with

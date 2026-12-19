@@ -10,5 +10,5 @@ pub mod floatexp;
 pub use bigfloat::{
     AstroFloat, Big, BigFloat, DashuFloat, GUARD_BITS, ParseBigFloatError, precision_for_spacing,
 };
-pub use complex::{BigComplex, FloatExpComplex};
+pub use complex::{BigComplex, F64Complex, FloatExpComplex};
 pub use floatexp::{FloatExp, ParseFloatExpError};

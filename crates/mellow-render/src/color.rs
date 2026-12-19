@@ -33,6 +33,16 @@ impl CosinePalette {
         scale: 1.0,
     };
 
+    /// Name of [`CosinePalette::DEFAULT`] in scene files.
+    pub const DEFAULT_NAME: &'static str = "default";
+
+    /// The built-in palette called `name` (scene files refer to palettes by name; TOML palette
+    /// files come in Phase 4).
+    #[must_use]
+    pub fn by_name(name: &str) -> Option<Self> {
+        (name == Self::DEFAULT_NAME).then_some(Self::DEFAULT)
+    }
+
     /// RGBA8 color for a smooth iteration count; `NaN` (interior) is opaque black.
     #[must_use]
     pub fn color(&self, mu: f32) -> [u8; 4] {
@@ -58,9 +68,29 @@ impl Default for CosinePalette {
 }
 
 /// Colors every pixel of `field`, returning tightly packed RGBA8 rows (top row first).
+///
+/// `μ` is measured from the field's smallest escaped `μ`, so the palette spans the same range at
+/// every depth: deep views have `μ` in the thousands but vary by only tens across the image,
+/// which `ln(1 + μ)` would squeeze into a few percent of one palette cycle.
 #[must_use]
 pub fn colorize(field: &Field, palette: &CosinePalette) -> Vec<u8> {
-    field.mu.iter().flat_map(|&mu| palette.color(mu)).collect()
+    let base = mu_floor(field);
+    field
+        .mu
+        .iter()
+        .flat_map(|&mu| palette.color(mu - base))
+        .collect()
+}
+
+/// The smallest escaped `μ` of `field`, or 0 when nothing escaped.
+fn mu_floor(field: &Field) -> f32 {
+    let min = field
+        .mu
+        .iter()
+        .copied()
+        .filter(|m| m.is_finite())
+        .fold(f32::INFINITY, f32::min);
+    if min.is_finite() { min } else { 0.0 }
 }
 
 /// Maps `[0, 1]` to `0..=255` with rounding, clamping values outside the range.
@@ -115,11 +145,34 @@ mod tests {
             max_iter: 10,
             mu: vec![f32::NAN, 3.0],
             iter: vec![Field::UNRESOLVED, 2],
+            stats: crate::field::RenderStats::default(),
         };
         let rgba = colorize(&field, &CosinePalette::DEFAULT);
         assert_eq!(rgba.len(), 8);
         assert_eq!(rgba[..4], [0, 0, 0, 255]);
-        assert_eq!(rgba[4..], CosinePalette::DEFAULT.color(3.0));
+        // The only escaped pixel is the smallest μ: it gets the palette's start color.
+        assert_eq!(rgba[4..], CosinePalette::DEFAULT.color(0.0));
+    }
+
+    #[test]
+    fn deep_fields_use_the_whole_palette() {
+        // The same μ spread at depth (thousands) and near the top colors the same.
+        let make = |offset: f32| Field {
+            width: 3,
+            height: 1,
+            max_iter: 10_000,
+            mu: vec![offset + 1.0, offset + 5.0, offset + 20.0],
+            iter: vec![1, 5, 20],
+            stats: crate::field::RenderStats::default(),
+        };
+        let p = CosinePalette::DEFAULT;
+        assert_eq!(colorize(&make(2700.0), &p), colorize(&make(1.0), &p));
+        assert_eq!(mu_floor(&make(2700.0)), 2701.0);
+        let interior = Field {
+            mu: vec![f32::NAN; 3],
+            ..make(0.0)
+        };
+        assert_eq!(mu_floor(&interior), 0.0);
     }
 
     #[test]

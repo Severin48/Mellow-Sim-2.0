@@ -1,0 +1,9 @@
+description = "P at depth 1e-12. Perturbation with f64 deltas (direct f64 in Phase 1)."
+source = "Phase 1 baseline view"
+center_re = "-0.743643887037158704752191506114774"
+center_im = "0.131825904205311970493132056385139"
+zoom = "1e12"
+width = 1280
+height = 720
+max_iter = 10000
+palette = "default"

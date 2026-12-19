@@ -6,6 +6,7 @@ publish.workspace = true
 
 [dependencies]
 mellow-gpu.workspace = true
+mellow-math.workspace = true
 mellow-render.workspace = true
 eframe.workspace = true
 env_logger.workspace = true
