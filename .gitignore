@@ -1,0 +1,29 @@
+# Local working notes and implementation plans (not versioned)
+/docs/plans/
+
+# Rust build output
+/target/
+
+# Render outputs (stills, raw fields, videos, keyframe caches)
+/output/
+
+# Python tooling (tools/ uses uv)
+.venv/
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+
+# Editors / IDEs
+.vs/
+.idea/
+.vscode/*
+!.vscode/extensions.json
+*.swp
+
+# OS
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# Claude Code: per-user local settings (skills in .claude/skills/ are tracked)
+.claude/settings.local.json

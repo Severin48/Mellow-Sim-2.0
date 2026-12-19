@@ -1,0 +1,55 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "apps/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+# Internal crates
+# mellow-math = { path = "crates/mellow-math" }
+# mellow-fractal = { path = "crates/mellow-fractal" }
+mellow-gpu = { path = "crates/mellow-gpu" }
+# mellow-render = { path = "crates/mellow-render" }
+# mellow-export = { path = "crates/mellow-export" }
+
+# GPU / GUI. Keep `wgpu` on the same major version that `eframe`/`egui-wgpu` use,
+# so the renderer can share the GUI's device (check with `cargo tree -i wgpu`).
+wgpu = "30"  # must match eframe's wgpu; bump together
+eframe = "0.38"
+pollster = "1"
+
+# General
+anyhow = "1"
+thiserror = "2"
+log = "0.4"
+env_logger = "0.11"
+clap = { version = "4", features = ["derive"] }
+
+[workspace.lints.rust]
+unsafe_code = "warn"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+print_stdout = "warn"
+
+[profile.dev]
+opt-level = 1
+
+# Dependencies are optimized even in dev builds (wgpu/egui/image are slow unoptimized).
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+debug = "line-tables-only"
+
+# `cargo build --profile profiling`: release speed with full debug info for profilers.
+[profile.profiling]
+inherits = "release"
+debug = true

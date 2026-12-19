@@ -1,0 +1,378 @@
+# Mellow Sim 2.0: Architecture
+
+> Status: **draft**, 2026-12-19 (Phase 0 findings added the same day). Each decision is marked **Decided** or **Proposed**.
+> Proposed items are confirmed or revised by benchmarks during implementation.
+
+## 1. Goals and non-goals
+
+**Goals**
+
+1. Interactive deep-zoom GUI that stays responsive at any depth (target: 1e-1000 and
+   deeper), with progressive refinement instead of blocking renders.
+2. State-of-the-art deep-zoom math: perturbation, rebasing, bilinear approximation (BLA),
+   extended-range floats, and automatic reference and nucleus finding.
+3. GPU acceleration on NVIDIA **and** AMD from one code path, plus a parallel CPU path that
+   also serves as the reference implementation.
+4. Good-looking output: modern coloring, lighting and post-processing, adjustable live
+   without recomputing the fractal.
+5. Export of screenshots (PNG 8/16-bit, EXR raw data) and zoom videos (hardware or
+   software encoding).
+6. **Simple setup:** `cargo build` is the only build step. No submodules, no CMake, and no
+   native libraries to install. ffmpeg is a runtime dependency, needed only for video.
+
+**Non-goals for now** (the design leaves room for them):
+
+- Other formulas (Burning Ship, Multibrot, hybrids). Formulas sit behind a trait.
+- Web/WASM build. wgpu makes this possible later.
+- 3D fractals.
+
+## 2. Technology stack
+
+| Concern | Choice | Status |
+|---|---|---|
+| Core language | **Rust** (stable, MSVC toolchain on Windows) | Decided |
+| GPU compute | **wgpu** with **WGSL** shaders (Vulkan / DX12 / Metal). Version pinned to the one eframe uses (currently wgpu 30 / eframe 0.38), so the GUI and renderer share one device | Decided |
+| CPU parallelism | **rayon** (work-stealing over tiles); SIMD later (`wide` or `std::simd` when stable) | Decided |
+| GUI | **egui / eframe** with the wgpu backend, sharing the renderer's device | Decided |
+| Arbitrary precision | Pure-Rust implementation behind a `BigFloat` trait; `rug` (GMP/MPFR) as an optional feature | Proposed (benchmark) |
+| Image I/O | `image` (PNG 8/16-bit), `exr` (OpenEXR raw fields) | Decided |
+| Video encoding | **ffmpeg as a subprocess**, raw frames piped to stdin | Decided |
+| Scene/location files | TOML via `serde`; coordinates stored as decimal strings | Proposed |
+| Benchmarks | `criterion` | Decided |
+| Python | **Optional** tooling in `tools/` (uv-managed): ground truth via mpmath, plots, palette design | Decided |
+
+### 2.1 Why Rust: evaluation
+
+| Criterion | Rust | C++ (old version) | Python |
+|---|---|---|---|
+| Raw CPU performance | Same as C++ (LLVM) | Excellent | Only via numba/C extensions |
+| Vendor-neutral GPU | wgpu: Vulkan/DX12/Metal, NVIDIA + AMD + Intel | OpenCL (stagnant) or CUDA (NVIDIA only) / HIP | cupy (CUDA), taichi; heavy dependencies |
+| Build/setup on Windows | `cargo build`, done | CMake/vcxproj + vcpkg/submodules | Easy, but the fast paths add big dependencies |
+| Arbitrary precision | Pure-Rust crates (slower than MPFR); `rug` needs GNU toolchain on Windows | MPFR/GMP (best), but painful on Windows | mpmath/gmpy2 (fine for tools, slow in loops) |
+| GUI | egui (immediate mode, integrates with wgpu) | Dear ImGui / Qt | PySide/DearPyGui (GIL limits responsiveness) |
+| Correctness of parallel code | Data-race freedom enforced by the compiler | Manual | GIL |
+
+**Verdict: Rust.** It matches C++ speed, gives vendor-neutral GPU compute through wgpu, makes
+setup trivial with cargo, and prevents data races at compile time, which matters for a renderer
+with a GUI thread, worker threads and GPU queues.
+
+**Known risks and mitigations**
+
+1. *Arbitrary precision is weaker than MPFR in pure Rust.* High precision is only needed for
+   the **reference orbit**: one orbit per view, which is reused while zooming into the same
+   area. Its cost is O(iterations × limbs²) and it runs on a background thread. Mitigations:
+   the `BigFloat` trait, a benchmark of the candidates (a custom fixed-point limb type, since the
+   orbit only needs `sqr`, `mul`, `add`; `dashu-float`; `astro-float`), and `rug` behind a cargo
+   feature for users with a GNU toolchain.
+2. *WGSL has no portable f64.* This is irrelevant to the design: consumer GPUs run FP64 at 1/32
+   to 1/64 of FP32 speed (including the RTX 50 series), so GPU deep zoom uses **f32 and
+   extended-exponent f32** anyway (see §3.1).
+3. *GPU debugging tools are less mature than CUDA's.* Every GPU kernel has a CPU twin in
+   `mellow-fractal`, and tests compare them.
+4. *Compile times.* The code is split into a workspace, and dependencies are optimized in dev
+   builds (`[profile.dev.package."*"] opt-level = 3`).
+
+### 2.2 Platforms
+
+| Machine | Role |
+|---|---|
+| Windows 11, RTX 5070 Ti, Ryzen 9 5950X | Primary development and rendering. Uses the **Vulkan** backend (see below). |
+| MacBook Pro (Apple M5) | Second platform through wgpu's Metal backend. Apple GPUs have **no f64 at all**, which confirms the f32/FloatExp GPU design. A useful check that nothing depends on NVIDIA. |
+| WSL (Linux) | Linux build and CPU-only tests. GPU access inside WSL goes through translation layers and is not a target. |
+
+**Backend choice (measured with `mellow gpu`, wgpu 30, RTX 5070 Ti):** only the Vulkan backend
+exposes `SHADER_F64`, `SHADER_F16` and `SUBGROUP`. DX12 and GL expose none of them. The adapter
+ranking in `mellow-gpu` therefore prefers discrete GPU → Vulkan/Metal → DX12 → GL, and the GUI and
+CLI share that ranking. `WGPU_BACKEND=dx12` can still force another backend.
+
+**Buffer limits:** the maximum storage-buffer *binding* is 2 GiB (the maximum buffer is 4 GiB),
+even with 16 GB of VRAM. See §3.5 for the consequences.
+
+### 2.3 Why only Rust, WGSL and optional Python
+
+One language for the whole pipeline keeps setup
+simple. The only other languages are **WGSL** (shaders; it has to be a shading language) and
+optional **Python** for offline tooling (high-precision ground truth with mpmath, benchmark
+plots, palette experiments). Python is never needed to build or run the application.
+
+## 3. Mathematical approach
+
+### 3.1 Precision tiers
+
+The renderer picks a tier from the zoom depth. Approximate thresholds:
+
+| Pixel spacing | Method | Delta / pixel number type | Backend |
+|---|---|---|---|
+| > ~1e-6 | Direct iteration | f32 (GPU) / f64 (CPU) | GPU, CPU |
+| ~1e-6 … ~1e-30 | Perturbation | f32 deltas | GPU |
+| ~1e-6 … ~1e-300 | Perturbation | f64 deltas | CPU |
+| any deeper | Perturbation | **FloatExp** (f32 or f64 mantissa + i32 exponent) | GPU, CPU |
+
+- **FloatExp** (extended range): a mantissa plus a separate integer exponent, normalized
+  lazily. It lifts the f32 limit of 1e-38 and the f64 limit of 1e-308. Because BLA skips most
+  iterations at depth, FloatExp's per-step overhead matters little in practice.
+- The **view center** is stored as `BigFloat` (precision grows with depth: about
+  `log2(1/pixel_spacing) + 64` bits). **Zoom** is stored as FloatExp.
+- Iteration counts at depth reach 1e6 to 1e9, beyond the 24-bit f32 mantissa. The integer
+  iteration count is therefore stored as `u32`/`u64`, with the fractional part as f32.
+- Derivatives (for distance estimation) overflow f32 at depth, so they use FloatExp or a
+  per-pixel log scale.
+
+### 3.2 Perturbation
+
+Compute one high-precision **reference orbit** `Z_n` at the reference point `C`. Each pixel
+`c = C + δc` then iterates only its small deviation `δz_n = z_n − Z_n` in low precision:
+
+```
+δz_{n+1} = 2·Z_n·δz_n + δz_n² + δc
+```
+
+`Z_n` is rounded and stored in low precision (f32/f64, or FloatExp where needed) and uploaded
+to the GPU once per reference.
+
+### 3.3 Rebasing (Zhuoran, 2021)
+
+Older approaches (Pauldelbrot's glitch criterion plus multiple references) detected and
+re-rendered "glitched" pixels. **Rebasing** avoids glitches with a single reference:
+
+```
+if |Z_n + δz_n| < |δz_n|:      # the pixel orbit is closer to 0 than to the reference
+    δz := Z_n + δz_n;  n := 0  # restart from the start of the reference orbit
+```
+
+The same move is applied when the pixel reaches the end of a reference orbit that escaped.
+This removes glitch detection and multi-reference bookkeeping.
+
+### 3.4 Bilinear approximation (BLA)
+
+For `l` consecutive steps starting at reference index `m`, as long as `|δz|` stays below a
+validity radius `r`:
+
+```
+δz_{m+l} ≈ A·δz_m + B·δc
+```
+
+- Single step: `A = 2·Z_m`, `B = 1`, valid while `|δz| < r ≈ ε·|Z_m|`. Here `ε` comes from
+  the precision of the number type (≈2⁻²⁴ for f32, ≈2⁻⁵³ for f64).
+- Merging step `x` followed by `y`: `A = A_y·A_x`, `B = A_y·B_x + B_y`,
+  `r = min(r_x, max(0, (r_y − |B_x|·|δc|_max) / |A_x|))`.
+- Steps are merged pairwise into a **binary table** (levels of length 1, 2, 4, …). Each pixel
+  greedily takes the longest valid step. This skips the vast majority of iterations at deep
+  zooms; skips of millions of iterations are common inside minibrot areas.
+- BLA **supersedes series approximation** (K.I. Martin 2013). Series approximation is not
+  implemented except possibly as a benchmark comparison.
+- The exact constants (ε, safety factors) are tuned against ground truth in tests.
+
+### 3.5 Reference selection and nucleus finding
+
+- Default reference: the view center.
+- Better reference: a nearby **periodic nucleus** (minibrot center). Find the period with
+  ball or box period detection, then refine the nucleus with **Newton's method** in
+  `BigFloat`. A periodic reference never escapes and can be iterated indefinitely. The same
+  machinery powers "auto-zoom into the nearest minibrot" for exploration and video paths.
+- **Reuse:** while the view zooms in around the same point, the reference and BLA table stay
+  valid. Only `δc` changes, and the BLA table is rebuilt when `|δc|_max` changes a lot. A
+  higher max-iteration count only *extends* the orbit.
+- **Memory:** 1e9 reference steps × 8 B (complex f32) = 8 GB. A VRAM budget caps the orbit
+  length. A single storage binding holds at most 2 GiB (≈268M complex-f32 steps), so long orbits
+  (and BLA tables) are split into segments across several bindings or uploaded as a moving
+  window. Later, compress the reference orbit (store sparse waypoints and regenerate segments
+  on demand).
+
+### 3.6 Per-pixel quantities
+
+- **Escape** with a large radius (e.g. 2¹⁰) for an accurate **smooth iteration count**:
+  `μ = n + 1 − log₂(ln|z|)`.
+- **Derivative** `dz/dc` (`d_{n+1} = 2·z_n·d_n + 1`, using the full `z_n = Z_n + δz_n`) gives
+  the **exterior distance estimate** `DE = |z|·ln|z| / |d|` and the **surface normal**
+  `u = z/d` for slope lighting.
+- **Interior detection:** the derivative with respect to `z` (`|dz/dz| < ε`) indicates an
+  attracting cycle and enables early exit plus interior coloring. Brent cycle detection is
+  used on the shallow direct path.
+- **Accumulators for coloring:** stripe average (Härkönen), triangle inequality average,
+  orbit traps, final angle `arg(z)`.
+- **Automatic max iterations** from the iteration histogram of the previous frame.
+
+## 4. System architecture
+
+### 4.1 Workspace layout
+
+```
+mellow-sim-2.0/
+├─ Cargo.toml               workspace root
+├─ crates/
+│  ├─ mellow-math/          BigFloat trait + impls, FloatExp, complex types, coordinates
+│  ├─ mellow-fractal/       reference orbits, nucleus/period finding, BLA tables,
+│  │                        CPU kernels (rayon), Formula trait
+│  ├─ mellow-gpu/           wgpu device, buffers, compute pipelines (iterate, color, post),
+│  │                        WGSL in src/shaders/*.wgsl
+│  ├─ mellow-render/        Scene model, renderer facade (backend choice), progressive
+│  │                        scheduler, caches, cancellation
+│  └─ mellow-export/        PNG/EXR writers, ffmpeg pipe, video pipelines
+├─ apps/
+│  ├─ mellow-gui/           eframe application
+│  └─ mellow-cli/           headless renders of stills and videos from scene files
+├─ scenes/                  example + regression locations (*.toml)
+├─ tools/                   optional Python (uv): ground truth, plots, palette design
+├─ documentation/           tracked docs (this file)
+└─ docs/plans/              local plans (gitignored)
+```
+
+Dependency direction: `apps → render → {gpu, fractal, export} → math`. `mellow-fractal` has no
+GPU dependency, so it can be tested in isolation.
+
+### 4.2 Render pipeline
+
+```
+Scene  (center: BigFloat, zoom: FloatExp, rotation, formula, max_iter, color + FX params)
+  │
+  ▼
+[1] Reference stage     CPU, high precision, background thread, cancellable
+    nucleus search → reference orbit Z_n → BLA table       (cached, reused across frames)
+  │
+  ▼
+[2] Iteration stage     GPU compute (or CPU rayon tiles)
+    perturbation + rebasing + BLA skipping  →  RAW FIELD (per-pixel G-buffer)
+    progressive: low-res preview → full res → extra AA samples accumulate
+  │
+  ▼
+[3] Coloring stage      GPU: raw field + palette + lighting  →  linear HDR color (rgba16f)
+  │
+  ▼
+[4] Post stage          GPU: AA resolve, bloom, tone map, grading, dither  →  sRGB
+  │
+  ▼
+GUI texture  |  PNG  |  EXR  |  ffmpeg pipe
+```
+
+The key design property: **stages 3–4 are cheap and separate from stage 2.** Palette,
+lighting and effects can be changed live at full frame rate without re-iterating, and exported
+raw fields can be recolored later, including whole videos.
+
+**Raw field layout** (struct-of-arrays GPU storage buffers, exportable as EXR channels):
+iteration count (u32) and fraction (f32), log of the distance estimate (f32), normal (2× f16),
+stripe/TIA accumulators (f32), and flags (interior, period, escaped).
+
+### 4.3 Threading and scheduling
+
+- **GUI thread** (eframe) never blocks. It sends `RenderRequest`s and shows the latest
+  available texture.
+- **Render coordinator thread** owns the job queue. Each new view increments a *generation*
+  counter, and stale work is cancelled cooperatively.
+- **Reference worker(s)** compute orbits and BLA tables in the background. A deeper or extended
+  orbit can be computed while the current one is still in use.
+- **GPU work is chunked:** each dispatch has a bounded iteration budget, and per-pixel state
+  (`n`, `δz`, derivative) is persisted between dispatches. This keeps frames interactive and
+  avoids the Windows GPU watchdog (TDR, about 2 s). The old version's `continue_mandel` kernel
+  was a first form of this.
+- **CPU backend:** 64×64 tiles in a `rayon` pool, with tiles ordered center-out so the region
+  of interest finishes first.
+- **Instant feedback while navigating:** the previous frame is reprojected (scaled/panned) as a
+  placeholder while the new one refines.
+
+### 4.4 Interaction (GUI)
+
+Scroll-zoom around the cursor, drag to pan, zoom box, rotation, undo/redo history, location
+bookmarks (scene files), a live palette/effects panel, an info overlay (depth, iterations,
+reference period, timings, backend), "zoom to nearest minibrot", and screenshot/video export
+dialogs.
+
+## 5. Coloring and after-effects
+
+**Coloring**
+- Smooth iteration with cyclic palettes. Iteration is log-scaled so the palette density
+  stays constant across depth. Optional histogram equalization.
+- Palettes are gradients interpolated in **OKLab/OKLCH**, which avoids muddy RGB midpoints. A
+  gradient editor and palette offset animation are included.
+- **Distance estimation** for crisp filaments and boundary glow.
+- **Slope / normal-map lighting** (Lambert and Blinn-Phong, multiple lights, adjustable height).
+- **Stripe average** and **triangle inequality average** coloring, orbit traps, interior coloring.
+- Layers blend several of these, for example palette × lighting + DE glow.
+
+**Post-processing** (GPU, linear HDR until the final step)
+- Supersampling: jittered samples (blue-noise or Halton) with a Gaussian or Lanczos
+  reconstruction filter. It refines progressively while the view is idle.
+- Bloom (mip-chain or dual-Kawase), tone mapping (AgX or ACES), exposure, contrast,
+  saturation, curves.
+- Vignette, optional film grain, and optional subtle chromatic aberration.
+- **Blue-noise dithering** on output, which removes banding in 8-bit images and video.
+
+## 6. Export
+
+### 6.1 Stills
+PNG 8/16-bit at any resolution (tiled rendering for images larger than a GPU texture) and EXR
+with the raw field for later recoloring. Scene metadata is embedded in the PNG text chunks, so
+a screenshot can be reopened as a location.
+
+### 6.2 Video: two modes
+- **Keyframe mode** (zoomasm-style, the default for straight zooms): render oversized keyframes
+  at zoom factors 2ᵏ and store their raw fields on disk. Each output frame blends the two
+  enclosing keyframes, scaled and optionally rotated. Cost: about `log₂(total zoom)` keyframes
+  instead of `fps × duration` full renders. The whole video can be recolored without
+  recomputing.
+- **Direct mode:** render every frame. Use it for arbitrary camera paths, pans and true motion
+  blur (sub-frame accumulation). The reference orbit is shared across frames.
+- **Pacing:** constant speed in log-zoom space, optional ease-in/out, and an iteration ramp.
+- **Encoding:** frames are piped to ffmpeg. Presets: `hevc_nvenc`/`av1_nvenc`, `*_amf` (AMD),
+  `libx265` (quality), ProRes or a PNG sequence (editing). Output is 10-bit to avoid banding.
+- **Resumable:** keyframes and frames are cached on disk, so a crash does not lose hours of
+  rendering.
+
+## 7. Data formats
+
+- **Scene file (TOML):** `center_re`/`center_im` as decimal strings, `zoom` as a string
+  (e.g. `"3.2e-1234"`), rotation, max_iter, formula, palette reference, and the effect stack.
+- **Palettes:** TOML gradient definitions in `scenes/palettes/`.
+- **Raw fields:** multi-channel EXR.
+- **Import:** Kalles Fraktaler `.kfr` locations (nice-to-have; gives access to many known deep
+  locations).
+
+## 8. Verification and performance
+
+- **Ground truth:** a slow, direct `BigFloat` iteration of sample pixels is compared with the
+  perturbation/BLA results (iteration counts equal on almost all pixels, within a tolerance).
+  Optional mpmath scripts in `tools/` generate independent reference data.
+- **Backend equivalence:** GPU output is compared with CPU output on the same scenes.
+- **Golden images:** small renders of `scenes/test/*` with a tolerant image diff.
+- **Benchmarks (criterion):** reference orbit speed per precision, BLA table build,
+  pixel-iterations per second per tier and backend. Results are tracked across changes.
+- **Hard locations:** a curated set of deep, dense and glitch-prone locations.
+
+## 9. Decision log
+
+| # | Decision | Status |
+|---|---|---|
+| D1 | Rust for all application code | Decided |
+| D2 | wgpu + WGSL for GPU (no CUDA/OpenCL) | Decided |
+| D3 | egui/eframe GUI sharing the wgpu device | Decided |
+| D4 | f32/FloatExp on the GPU; no reliance on GPU f64 | Decided |
+| D5 | Rebasing + BLA (no glitch detection, no series approximation) | Decided |
+| D6 | Compute (raw field) separated from coloring/post | Decided |
+| D7 | ffmpeg as a subprocess, not linked | Decided |
+| D8 | Python only for optional offline tooling | Decided |
+| D9 | Arbitrary-precision backend | Proposed: decide after benchmark |
+| D10 | TOML scene files | Proposed |
+| D11 | Prefer Vulkan (Windows/Linux) and Metal (macOS); shared adapter ranking for GUI and CLI | Decided |
+| D12 | wgpu version follows eframe's; bump both together | Decided |
+
+## 10. Open questions
+
+- Which pure-Rust arbitrary-precision backend is fast enough, or is a custom fixed-point type
+  worth it?
+- f16 versus f32 for raw-field channels (memory versus quality at 8K+).
+- How to generalize BLA for non-analytic formulas (e.g. Burning Ship needs special handling)
+  once other formulas are added.
+- CI: GitHub Actions for fmt/clippy/CPU tests on Windows, Linux and macOS once a remote exists.
+  GPU tests stay local, on the RTX 5070 Ti and the M5.
+
+## 11. References
+
+- K. I. Martin, *SuperFractalThing Maths* (2013): perturbation and series approximation.
+- Pauldelbrot, glitch detection criterion (fractalforums, 2014).
+- Zhuoran, rebasing and bilinear approximation (fractalforums.org, 2021); the *Imagina* renderer.
+- Claude Heiland-Allen (mathr.co.uk): *Deep zoom theory and practice*; Kalles Fraktaler 2+,
+  Fraktaler 3, and *zoomasm* (keyframe video assembly).
+- M. Renzetti, *FractalShark*: CUDA perturbation with linear approximation and HDR floats.
+- J. Härkönen, *On Smooth Fractal Coloring Techniques* (2007): stripe average coloring.
+- B. Ottosson, *A perceptual color space for image processing* (OKLab, 2020).
+- I. Quilez: articles on smooth iteration count and distance estimation.

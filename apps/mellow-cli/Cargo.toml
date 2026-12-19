@@ -1,0 +1,20 @@
+[package]
+name = "mellow-cli"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "mellow"
+path = "src/main.rs"
+
+[dependencies]
+mellow-gpu.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+env_logger.workspace = true
+log.workspace = true
+pollster.workspace = true
+
+[lints]
+workspace = true

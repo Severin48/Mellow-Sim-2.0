@@ -1,0 +1,46 @@
+# Mellow Sim 2.0
+
+A fast, beautiful, deep-zooming Mandelbrot explorer, the successor to the original
+C++/OpenCL MellowSim.
+
+- **Unlimited zoom depth**: perturbation theory with rebasing, bilinear approximation (BLA),
+  and extended-exponent floats.
+- **GPU and CPU**: vendor-neutral GPU compute through wgpu (Vulkan/DX12/Metal, so NVIDIA and AMD
+  both work) plus a rayon-parallel CPU path.
+- **Good-looking output**: distance estimation, slope lighting, stripe coloring, OKLab palettes,
+  bloom, tone mapping and supersampling.
+- **Export**: PNG and EXR stills, and zoom videos through ffmpeg (NVENC, AMF, x265, ProRes).
+
+Status: project skeleton (Phase 0). See [documentation/architecture.md](documentation/architecture.md).
+
+## Requirements
+
+- Rust (stable, installed via [rustup](https://rustup.rs)). On Windows the MSVC toolchain is used.
+- ffmpeg on `PATH`, needed only for video export.
+- Optional: [uv](https://docs.astral.sh/uv/) for the Python scripts in `tools/`.
+
+## Build and run
+
+```sh
+cargo build --release
+cargo run --release -p mellow-gui        # interactive explorer
+cargo run --release -p mellow-cli -- gpu # list GPU adapters and the one the renderer uses
+```
+
+Before committing, run `cargo fmt --all`, `cargo clippy --workspace --all-targets` and
+`cargo test --workspace`.
+
+The renderer prefers the Vulkan backend (Metal on macOS), because on Windows only Vulkan
+exposes the shader features it uses. Set `WGPU_BACKEND=dx12` (or `vulkan`, `metal`, `gl`) to
+override it, and `RUST_LOG=debug` for verbose logs.
+
+## Repository layout
+
+| Path             | Contents                                              |
+|------------------|-------------------------------------------------------|
+| `crates/`        | Library crates (math, fractal, gpu, render, export)   |
+| `apps/`          | `mellow-gui` (interactive) and `mellow-cli` (headless) |
+| `scenes/`        | Example and test locations (from Phase 2)             |
+| `tools/`         | Optional Python helpers (later; not needed to build or run) |
+| `documentation/` | Architecture and design documentation                 |
+| `docs/plans/`    | Local implementation plans (gitignored)               |

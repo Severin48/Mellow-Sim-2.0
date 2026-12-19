@@ -1,0 +1,5 @@
+//! Fractal mathematics on the CPU: reference orbits, period detection and nucleus finding,
+//! bilinear-approximation (BLA) tables, and the rayon-parallel CPU iteration kernels that also
+//! serve as the reference implementation for the GPU kernels.
+//!
+//! See `documentation/architecture.md` §3.
