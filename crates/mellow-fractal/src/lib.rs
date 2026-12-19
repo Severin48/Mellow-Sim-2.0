@@ -3,3 +3,7 @@
 //! serve as the reference implementation for the GPU kernels.
 //!
 //! See `documentation/architecture.md` §3.
+
+pub mod escape;
+
+pub use escape::{ESCAPE_RADIUS, ESCAPE_RADIUS_SQ, Escape, escape_time, smooth_mu};
