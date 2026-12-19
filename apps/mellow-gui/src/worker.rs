@@ -10,7 +10,9 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use mellow_render::{CosinePalette, View, colorize, render_cpu_cancellable};
+use mellow_render::{
+    CosinePalette, DirectKernel, View, colorize, render_cpu_cancellable, suggest_max_iter,
+};
 
 /// One frame to render.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -32,6 +34,8 @@ pub struct RenderResult {
     pub view: View,
     /// Iteration limit used.
     pub max_iter: u32,
+    /// Iteration limit [`suggest_max_iter`] proposes for the next frame of a similar view.
+    pub suggested_max_iter: u32,
     /// Tightly packed RGBA8 rows, top row first.
     pub rgba: Vec<u8>,
     /// Wall time spent iterating and coloring.
@@ -117,12 +121,18 @@ fn run(
 fn render(request: RenderRequest, latest: &AtomicU64) -> Option<RenderResult> {
     let start = Instant::now();
     let superseded = || latest.load(Ordering::Relaxed) != request.generation;
-    let field = render_cpu_cancellable(&request.view, request.max_iter, superseded)?;
+    let field = render_cpu_cancellable(
+        &request.view,
+        request.max_iter,
+        DirectKernel::Checked,
+        superseded,
+    )?;
     let rgba = colorize(&field, &CosinePalette::DEFAULT);
     Some(RenderResult {
         generation: request.generation,
         view: request.view,
         max_iter: request.max_iter,
+        suggested_max_iter: suggest_max_iter(&field),
         rgba,
         elapsed: start.elapsed(),
     })
@@ -164,6 +174,7 @@ mod tests {
         assert_eq!(result.generation, 1);
         assert_eq!(result.view, View::home(16, 9));
         assert_eq!(result.rgba.len(), 16 * 9 * 4);
+        assert!(result.suggested_max_iter >= mellow_render::AUTO_MAX_ITER_MIN);
         assert_eq!(notified.load(Ordering::Relaxed), 1);
     }
 

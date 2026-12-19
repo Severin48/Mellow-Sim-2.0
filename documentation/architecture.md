@@ -188,10 +188,17 @@ validity radius `r`:
   `u = z/d` for slope lighting.
 - **Interior detection:** the derivative with respect to `z` (`|dz/dz| < ε`) indicates an
   attracting cycle and enables early exit plus interior coloring. Brent cycle detection is
-  used on the shallow direct path.
+  used on the shallow direct path, together with the main-cardioid and period-2-bulb tests.
+  Its tolerance is relative to the pixel spacing (1e-4 × spacing): 1e-2 × spacing already
+  misjudged slowly escaping pixels near parabolic points. The checked path gives byte-identical
+  images to the plain loop on the baseline views.
 - **Accumulators for coloring:** stripe average (Härkönen), triangle inequality average,
   orbit traps, final angle `arg(z)`.
-- **Automatic max iterations** from the iteration histogram of the previous frame.
+- **Automatic max iterations** from the iteration histogram of the previous frame
+  (`mellow_render::suggest_max_iter`): double while >0.5% of the non-proven pixels hit the limit
+  and >0.2% escape in the upper half of the range; lower to 4× the 99.9th escape percentile when
+  that percentile is below 1/8 of the limit; clamp to 256..=1e8. The gap between the two rules
+  keeps the value from oscillating.
 
 ## 4. System architecture
 

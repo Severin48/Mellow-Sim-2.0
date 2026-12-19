@@ -16,8 +16,9 @@ const ZOOM_PER_NOTCH: f64 = 1.25;
 const ZOOM_PER_KEY: f64 = 2.0;
 /// Iteration limit at startup and after a reset.
 const DEFAULT_MAX_ITER: u32 = 1000;
-/// Range of the logarithmic max-iteration slider.
-const MAX_ITER_RANGE: std::ops::RangeInclusive<u32> = 100..=1_000_000;
+/// Range of the logarithmic max-iteration slider. It must cover the automatic range: egui
+/// clamps the bound value whenever the slider is shown, even when disabled.
+const MAX_ITER_RANGE: std::ops::RangeInclusive<u32> = 100..=mellow_render::AUTO_MAX_ITER_MAX;
 
 /// Render resolution relative to the screen's physical pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,6 +63,8 @@ pub struct MellowApp {
     /// The view the user is looking at; its size is the render size in pixels.
     view: View,
     max_iter: u32,
+    /// Follow the worker's suggested iteration limit after each frame.
+    auto_iter: bool,
     scale: ResolutionScale,
     /// Generation of the newest request sent.
     generation: u64,
@@ -93,6 +96,7 @@ impl MellowApp {
             worker: Worker::spawn(move || ctx.request_repaint()),
             view: View::home(1, 1),
             max_iter: DEFAULT_MAX_ITER,
+            auto_iter: true,
             scale: ResolutionScale::Full,
             generation: 0,
             requested: None,
@@ -102,9 +106,13 @@ impl MellowApp {
         }
     }
 
-    /// Back to the whole set (keeps the image size).
+    /// Back to the whole set (keeps the image size). In auto mode the iteration limit starts
+    /// over too.
     fn reset(&mut self) {
         self.view = View::home(self.view.width, self.view.height);
+        if self.auto_iter {
+            self.max_iter = DEFAULT_MAX_ITER;
+        }
     }
 
     /// Takes the newest finished frame from the worker, if it is newer than the one shown.
@@ -123,15 +131,21 @@ impl MellowApp {
             generation,
             view,
             max_iter,
+            suggested_max_iter,
             rgba,
             elapsed,
         } = result;
         log::debug!(
-            "frame {generation}: {}x{}, {max_iter} iter, {:.0} ms",
+            "frame {generation}: {}x{}, {max_iter} iter (suggested {suggested_max_iter}), {:.0} ms",
             view.width,
             view.height,
             elapsed.as_secs_f64() * 1e3
         );
+        // Only a frame rendered with the current limit may move it, so one suggestion is applied
+        // once; the changed limit then triggers a new request.
+        if self.auto_iter && max_iter == self.max_iter {
+            self.max_iter = suggested_max_iter;
+        }
         let size = [view.width as usize, view.height as usize];
         let image = egui::ColorImage::from_rgba_unmultiplied(size, &rgba);
         let options = egui::TextureOptions::LINEAR;
@@ -170,7 +184,11 @@ impl MellowApp {
         ui.heading("Mellow Sim 2.0");
         ui.separator();
         ui.label("Max iterations");
-        ui.add(egui::Slider::new(&mut self.max_iter, MAX_ITER_RANGE).logarithmic(true));
+        ui.checkbox(&mut self.auto_iter, "Auto");
+        ui.add_enabled(
+            !self.auto_iter,
+            egui::Slider::new(&mut self.max_iter, MAX_ITER_RANGE).logarithmic(true),
+        );
         ui.add_space(6.0);
         ui.label("Resolution");
         ui.horizontal(|ui| {
@@ -186,7 +204,7 @@ impl MellowApp {
         ui.small("Scroll: zoom at cursor\nDrag: pan\n+ / −: zoom at center\nR: reset");
         ui.separator();
         ui.small(format!("GPU: {}", self.gpu_label));
-        ui.small("Renderer: CPU, direct f64, 1 thread");
+        ui.small("Renderer: CPU, direct f64 + interior checks, 1 thread");
     }
 
     /// Handles mouse and keyboard navigation on the image area.
@@ -269,7 +287,11 @@ impl MellowApp {
             format!("re   {}", fmt_significant(v.center_re, 17)),
             format!("im   {}", fmt_significant(v.center_im, 17)),
             format!("zoom {:.3e}", v.zoom),
-            format!("iter {}", self.max_iter),
+            format!(
+                "iter {}{}",
+                self.max_iter,
+                if self.auto_iter { " (auto)" } else { "" }
+            ),
             format!("size {} × {}", v.width, v.height),
         ];
         if let Some(s) = &self.shown {

@@ -6,4 +6,7 @@
 
 pub mod escape;
 
-pub use escape::{ESCAPE_RADIUS, ESCAPE_RADIUS_SQ, Escape, escape_time, smooth_mu};
+pub use escape::{
+    ESCAPE_RADIUS, ESCAPE_RADIUS_SQ, Escape, escape_time, escape_time_fast, in_cardioid_or_bulb,
+    smooth_mu,
+};

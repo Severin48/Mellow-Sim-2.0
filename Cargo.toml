@@ -28,6 +28,9 @@ log = "0.4"
 env_logger = "0.11"
 clap = { version = "4", features = ["derive"] }
 
+# Benchmarks (`cargo bench -p <crate>`)
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+
 # Images (PNG only for now; EXR comes with mellow-export)
 image = { version = "0.25", default-features = false, features = ["png"] }
 

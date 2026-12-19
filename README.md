@@ -29,6 +29,8 @@ cargo run --release -p mellow-gui        # interactive explorer
 cargo run --release -p mellow-cli -- gpu # list GPU adapters and the one the renderer uses
 cargo run --release -p mellow-cli -- render --center=-0.75,0 --zoom 1 --size 1280x720 \
     --max-iter 1000 -o output/render.png  # still image (these are the defaults)
+# --max-iter auto picks the limit from preview renders; --plain disables the interior checks
+cargo bench -p mellow-fractal --bench escape  # criterion benchmarks of the per-pixel cost
 ```
 
 Before committing, run `cargo fmt --all`, `cargo clippy --workspace --all-targets` and

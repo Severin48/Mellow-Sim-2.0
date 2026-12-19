@@ -112,7 +112,9 @@ mod tests {
         let field = Field {
             width: 2,
             height: 1,
+            max_iter: 10,
             mu: vec![f32::NAN, 3.0],
+            iter: vec![Field::UNRESOLVED, 2],
         };
         let rgba = colorize(&field, &CosinePalette::DEFAULT);
         assert_eq!(rgba.len(), 8);
