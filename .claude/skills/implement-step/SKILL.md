@@ -71,7 +71,9 @@ When every step of the current phase is checked:
    implies, plus the latest handoff notes and Baselines.
 2. Write `docs/plans/NN-<short-name>.md`: a goal paragraph, a conventions block (decisions that
    hold for the whole phase), then one `### PN.k — Title` section per step, using the template
-   below. Size each step for one session, ending in something testable and preferably visible.
+   below. Make steps coarse: group related tasks into one step (a whole feature, end to end,
+   e.g. library code + CLI command + measurements), so a phase has about 2–4 steps. Each step
+   still fits one session and ends in something testable and preferably visible.
 3. List the steps in `checklist.md` and set **Current phase** and **Next step**.
 4. Stop and show the step list to the user for review. Do not implement in the same run.
 

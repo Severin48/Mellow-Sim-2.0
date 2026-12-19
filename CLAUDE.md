@@ -23,7 +23,7 @@ A deep-zoom Mandelbrot explorer in Rust (wgpu compute + egui GUI). The design is
 | `crates/mellow-render` | Scene/view model, render orchestration, coloring |
 | `crates/mellow-export` | PNG/EXR, ffmpeg video |
 | `apps/mellow-gui` | eframe app; shares the GPU device through `GpuContext::from_parts` |
-| `apps/mellow-cli` | Binary `mellow`: `gpu` (adapter report), more subcommands later |
+| `apps/mellow-cli` | Binary `mellow`: `gpu` (adapter report), `render` (PNG still, CPU) |
 
 Internal crates are listed commented out in the root `[workspace.dependencies]`. Uncomment one
 when it is first used (cargo warns about unused workspace dependencies).

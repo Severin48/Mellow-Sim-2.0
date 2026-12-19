@@ -1933,8 +1933,10 @@ dependencies = [
  "anyhow",
  "clap",
  "env_logger",
+ "image",
  "log",
  "mellow-gpu",
+ "mellow-render",
  "pollster",
 ]
 
@@ -1973,6 +1975,9 @@ version = "0.1.0"
 [[package]]
 name = "mellow-render"
 version = "0.1.0"
+dependencies = [
+ "mellow-fractal",
+]
 
 [[package]]
 name = "memchr"

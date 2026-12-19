@@ -10,9 +10,9 @@ publish = false
 [workspace.dependencies]
 # Internal crates
 # mellow-math = { path = "crates/mellow-math" }
-# mellow-fractal = { path = "crates/mellow-fractal" }
+mellow-fractal = { path = "crates/mellow-fractal" }
 mellow-gpu = { path = "crates/mellow-gpu" }
-# mellow-render = { path = "crates/mellow-render" }
+mellow-render = { path = "crates/mellow-render" }
 # mellow-export = { path = "crates/mellow-export" }
 
 # GPU / GUI. Keep `wgpu` on the same major version that `eframe`/`egui-wgpu` use,
@@ -27,6 +27,9 @@ thiserror = "2"
 log = "0.4"
 env_logger = "0.11"
 clap = { version = "4", features = ["derive"] }
+
+# Images (PNG only for now; EXR comes with mellow-export)
+image = { version = "0.25", default-features = false, features = ["png"] }
 
 [workspace.lints.rust]
 unsafe_code = "warn"
