@@ -64,6 +64,20 @@ the handoff note.
   don't commit; give the suggested message instead.
 - Final message (short): what was built, the check results, anything the user must look at, and
   the next step's id and title.
+- End the final message with a small progress table, percentages rounded to whole numbers:
+
+  | Scope | Progress | % |
+  |---|---|---|
+  | Step P2.2 (title) | 5/5 items | 100% |
+  | Phase 2 (name) | 2/4 steps | 50% |
+  | Project | Phase 1 done, Phase 2 at 50% | 25% |
+
+  - **Step:** share of the step's **Details** bullets and **Verify** items that are done (100%
+    once the step is ticked; less if something was deferred or left half-done).
+  - **Phase:** ticked steps / steps of the current phase.
+  - **Project:** Phases 1–6 of `00-roadmap.md` weigh equally (Phase 0 is setup and does not
+    count): (done phases + current phase's share) / 6. Phases not yet broken into steps count
+    0 until they start. Say it is an estimate when a later phase is still unplanned.
 
 ## Starting a new phase
 When every step of the current phase is checked:

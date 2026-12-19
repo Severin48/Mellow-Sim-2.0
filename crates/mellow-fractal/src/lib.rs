@@ -5,6 +5,7 @@
 //! See `documentation/architecture.md` §3.
 
 pub mod escape;
+pub mod ground_truth;
 
 pub use escape::{
     ESCAPE_RADIUS, ESCAPE_RADIUS_SQ, Escape, escape_time, escape_time_fast, in_cardioid_or_bulb,

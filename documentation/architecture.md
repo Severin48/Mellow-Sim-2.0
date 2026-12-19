@@ -61,9 +61,9 @@ with a GUI thread, worker threads and GPU queues.
 1. *Arbitrary precision is weaker than MPFR in pure Rust.* High precision is only needed for
    the **reference orbit**: one orbit per view, which is reused while zooming into the same
    area. Its cost is O(iterations × limbs²) and it runs on a background thread. Mitigations:
-   the `BigFloat` trait, a benchmark of the candidates (a custom fixed-point limb type, since the
-   orbit only needs `sqr`, `mul`, `add`; `dashu-float`; `astro-float`), and `rug` behind a cargo
-   feature for users with a GNU toolchain.
+   the `BigFloat` trait, a benchmark of the candidates (`dashu-float`, `astro-float`; a custom
+   fixed-point limb type if neither suffices), and `rug` behind a cargo feature for users with a
+   GNU toolchain. Outcome in §3.1 (D9).
 2. *WGSL has no portable f64.* This is irrelevant to the design: consumer GPUs run FP64 at 1/32
    to 1/64 of FP32 speed (including the RTX 50 series), so GPU deep zoom uses **f32 and
    extended-exponent f32** anyway (see §3.1).
@@ -117,6 +117,34 @@ The renderer picks a tier from the zoom depth. Approximate thresholds:
   iteration count is therefore stored as `u32`/`u64`, with the fractional part as f32.
 - Derivatives (for distance estimation) overflow f32 at depth, so they use FloatExp or a
   per-pixel log scale.
+
+**Number types (`mellow-math`).** `FloatExp { m: f64, e: i32 }` keeps `1 ≤ |m| < 2` after
+every operation (normalizing is a bit extraction, so it is done eagerly, not lazily); its range
+is about 10^±646 million. `BigFloat` is a small trait (add, sub, mul, square, mul by an integer
+or a power of 2, compare, decimal parse/print, conversion to f64/FloatExp), implemented for both
+candidates; results take the larger operand precision, rounded to nearest even.
+Precision for a view: `log2(1/spacing) + 64` bits, rounded up to a multiple of 64
+(`precision_for_spacing`).
+
+**BigFloat backend (D9).** Benchmark `cargo bench -p mellow-math --bench bigfloat` (Ryzen 9
+5950X, 2026-12-19): one complex step `z ← z² + c` (2 squares + 1 mul), µs per step, and parsing
+a 1000-digit decimal at 3392 bits:
+
+| Bits | 128 | 512 | 1024 | 2048 | 3392 | 4096 | parse 1000 digits |
+|---|---|---|---|---|---|---|---|
+| `astro-float` 0.9 | **0.49** | **0.75** | **1.31** | 3.26 | 6.87 | 9.39 | **58 µs** |
+| `dashu-float` 0.6 | 1.36 | 1.70 | 1.97 | **3.02** | **4.74** | **6.39** | 9.3 ms |
+
+`astro-float` is the default (`pub type Big = AstroFloat`): 1.5–2.8× faster up to 1024 bits
+(depth ~1e-290, the range of most zooms) and 160× faster at parsing. `dashu-float` wins above
+about 2048 bits (1.45× at 3392 bits, depth 1e-1000), probably through Karatsuba; it stays
+compiled as the alternative for very deep orbits and as a cross-check (tests require both
+backends to give identical orbits and ground truth). Both crates spend most of the time at low
+precision on allocation and normalization (a 128-bit step does about 10 ns of arithmetic). A
+custom fixed-point type with in-place `sqr_add` would close that gap, but the orbit is one per
+view and not the bottleneck there, so it is not written; revisit if reference-orbit time shows
+up in P2.4's profiles. Ground truth (`mellow_fractal::ground_truth`) iterates 1e5 steps at 4096
+bits in 0.95 s for a full-mantissa point (0.16 s for c = i, whose iterates are short).
 
 ### 3.2 Perturbation
 
@@ -357,7 +385,7 @@ a screenshot can be reopened as a location.
 | D6 | Compute (raw field) separated from coloring/post | Decided |
 | D7 | ffmpeg as a subprocess, not linked | Decided |
 | D8 | Python only for optional offline tooling | Decided |
-| D9 | Arbitrary-precision backend | Proposed: decide after benchmark |
+| D9 | Arbitrary-precision backend: `astro-float` by default (`Big`); `dashu-float` kept for > 2048 bits and as a cross-check; no custom fixed-point for now (§3.1) | Decided (P2.2) |
 | D10 | TOML scene files | Proposed |
 | D11 | Prefer Vulkan (Windows/Linux) and Metal (macOS); shared adapter ranking for GUI and CLI | Decided |
 | D12 | wgpu version follows eframe's; bump both together | Decided |
@@ -365,8 +393,9 @@ a screenshot can be reopened as a location.
 
 ## 10. Open questions
 
-- Which pure-Rust arbitrary-precision backend is fast enough, or is a custom fixed-point type
-  worth it?
+- Is a precision-dependent backend (dashu above ~2048 bits) or a custom fixed-point type with
+  in-place `sqr_add` worth it? Decide from reference-orbit timings in P2.4 (D9 settled the
+  default).
 - f16 versus f32 for raw-field channels (memory versus quality at 8K+).
 - How to generalize BLA for non-analytic formulas (e.g. Burning Ship needs special handling)
   once other formulas are added.

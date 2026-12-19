@@ -17,7 +17,7 @@ A deep-zoom Mandelbrot explorer in Rust (wgpu compute + egui GUI). The design is
 ## Crate map
 | Crate | Role |
 |---|---|
-| `crates/mellow-math` | BigFloat, FloatExp, complex, coordinates |
+| `crates/mellow-math` | `FloatExp`, `BigFloat` trait (`Big` = astro-float, `DashuFloat` alt), complex types |
 | `crates/mellow-fractal` | Iteration math, reference orbits, BLA, CPU kernels (no GPU deps) |
 | `crates/mellow-gpu` | wgpu device/adapter selection (`select_adapter`, `device_descriptor`), compute pipelines |
 | `crates/mellow-render` | Scene/view model, render orchestration, coloring |

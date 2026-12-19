@@ -9,7 +9,7 @@ publish = false
 
 [workspace.dependencies]
 # Internal crates
-# mellow-math = { path = "crates/mellow-math" }
+mellow-math = { path = "crates/mellow-math" }
 mellow-fractal = { path = "crates/mellow-fractal" }
 mellow-gpu = { path = "crates/mellow-gpu" }
 mellow-render = { path = "crates/mellow-render" }
@@ -27,6 +27,10 @@ thiserror = "2"
 log = "0.4"
 env_logger = "0.11"
 clap = { version = "4", features = ["derive"] }
+
+# Arbitrary precision (pure Rust; D9 picks the default backend)
+dashu-float = "0.6"
+astro-float = "0.9"
 
 # Benchmarks (`cargo bench -p <crate>`)
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
