@@ -2,7 +2,8 @@
 //!
 //! The GUI thread sends [`RenderRequest`]s and never blocks. The worker drains its queue so only
 //! the newest request runs, abandons a render as soon as a newer request arrives, and sends each
-//! finished frame back as a [`RenderResult`].
+//! finished frame back as a [`RenderResult`]. It keeps a [`RenderCache`], so the reference orbit
+//! and BLA table carry over between nearby views (zooming, panning, a higher iteration limit).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -11,7 +12,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use mellow_render::{
-    CosinePalette, RenderOptions, RenderStats, View, colorize, render_cpu_cancellable,
+    CosinePalette, RenderCache, RenderOptions, RenderStats, View, colorize, render_cpu_cached,
     suggest_max_iter,
 };
 
@@ -108,10 +109,11 @@ fn run(
     latest: &AtomicU64,
     notify: &dyn Fn(),
 ) {
+    let mut cache = RenderCache::new();
     while let Ok(first) = requests.recv() {
         // Drain the queue: only the newest request is worth rendering.
         let request = requests.try_iter().last().unwrap_or(first);
-        if let Some(result) = render(request, latest) {
+        if let Some(result) = render(request, latest, &mut cache) {
             if results.send(result).is_err() {
                 return;
             }
@@ -120,14 +122,20 @@ fn run(
     }
 }
 
-/// Renders one request, or returns `None` if a newer request superseded it on the way.
-fn render(request: RenderRequest, latest: &AtomicU64) -> Option<RenderResult> {
+/// Renders one request with the reference kept in `cache`, or returns `None` if a newer
+/// request superseded it on the way.
+fn render(
+    request: RenderRequest,
+    latest: &AtomicU64,
+    cache: &mut RenderCache,
+) -> Option<RenderResult> {
     let start = Instant::now();
     let superseded = || latest.load(Ordering::Relaxed) != request.generation;
-    let field = render_cpu_cancellable(
+    let field = render_cpu_cached(
         &request.view,
         request.max_iter,
         RenderOptions::default(),
+        cache,
         superseded,
     )?;
     let rgba = colorize(&field, &CosinePalette::DEFAULT);
@@ -200,9 +208,31 @@ mod tests {
     #[test]
     fn render_stops_once_superseded() {
         let latest = AtomicU64::new(2);
-        assert!(render(request(1, 64, 64), &latest).is_none());
+        let mut cache = RenderCache::new();
+        assert!(render(request(1, 64, 64), &latest, &mut cache).is_none());
         latest.store(1, Ordering::Relaxed);
-        assert!(render(request(1, 64, 64), &latest).is_some());
+        assert!(render(request(1, 64, 64), &latest, &mut cache).is_some());
+    }
+
+    #[test]
+    fn nearby_deep_frames_reuse_the_reference() {
+        let latest = AtomicU64::new(1);
+        let mut cache = RenderCache::new();
+        let zoom: mellow_math::FloatExp = "1e300".parse().unwrap();
+        let center = mellow_math::BigComplex::parse("0", "1", 64).unwrap();
+        let mut view = View::new(center, zoom, 16, 9);
+        let req = |view: &View, generation| RenderRequest {
+            generation,
+            view: view.clone(),
+            max_iter: 2000,
+        };
+        let first = render(req(&view, 1), &latest, &mut cache).unwrap();
+        assert!(!first.stats.reference_reused);
+        view.zoom_at(8.0, 4.5, 4.0);
+        latest.store(2, Ordering::Relaxed);
+        let second = render(req(&view, 2), &latest, &mut cache).unwrap();
+        assert!(second.stats.reference_reused);
+        assert!(second.stats.bla_levels > 0);
     }
 
     #[test]

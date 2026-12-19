@@ -1,5 +1,7 @@
 //! Every scene in `scenes/test/` must match BigFloat ground truth (Phase 2 conventions) with the
-//! tier its depth calls for, and with both delta types where both apply.
+//! tier its depth calls for, and with both delta types where both apply: with the default
+//! options (nucleus reference, BLA, interior checks), and with the plain P2.3 setup (center
+//! reference, no BLA, no interior checks).
 //!
 //! Only the default sample pixels are rendered ([`render_pixels`]), so the scenes are tested at
 //! their full size and pixel spacing for the cost of 145 pixels.
@@ -9,7 +11,8 @@ use std::path::{Path, PathBuf};
 use mellow_fractal::ground_truth::{compare, default_sample_pixels, truth_samples};
 use mellow_math::FloatExp;
 use mellow_render::{
-    DIRECT_MIN_SPACING, F64_DELTA_MIN_SPACING, MaxIter, RenderOptions, Scene, Tier, render_pixels,
+    DIRECT_MIN_SPACING, F64_DELTA_MIN_SPACING, MaxIter, ReferenceMode, RenderOptions, Scene, Tier,
+    render_pixels,
 };
 
 fn scene_dir() -> PathBuf {
@@ -69,23 +72,39 @@ fn test_scenes_match_ground_truth() {
             truth.iter().any(|t| !t.escape.is_interior()),
             "{name}: nothing escapes, a weak test"
         );
+        let plain = RenderOptions {
+            reference: ReferenceMode::Center,
+            bla: false,
+            interior: false,
+            ..RenderOptions::default()
+        };
         for tier in tiers_for(view.spacing()) {
-            let options = RenderOptions {
-                tier: Some(tier),
-                ..RenderOptions::default()
+            let setups: &[(&str, RenderOptions)] = if tier.is_perturbation() {
+                &[("default", RenderOptions::default()), ("plain", plain)]
+            } else {
+                &[("default", RenderOptions::default())]
             };
-            let (escapes, stats) = render_pixels(view, max_iter, options, &pixels);
-            let report = compare(&truth, &escapes);
-            eprintln!(
-                "{name} [{tier}]: {}/{} agree, {} unstable, max |Δμ| {:.2e}, reference {} ({} bits)",
-                report.agreeing,
-                report.samples - report.unstable,
-                report.unstable,
-                report.max_mu_diff,
-                stats.reference_len,
-                stats.precision,
-            );
-            assert!(report.passes(), "{name} [{tier}]: {report:?}");
+            for &(setup, options) in setups {
+                let options = RenderOptions {
+                    tier: Some(tier),
+                    ..options
+                };
+                let (escapes, stats) = render_pixels(view, max_iter, options, &pixels);
+                let report = compare(&truth, &escapes);
+                eprintln!(
+                    "{name} [{tier}, {setup}]: {}/{} agree, {} unstable, max |Δμ| {:.2e}, \
+                     reference {} ({} bits, period {:?}), BLA levels {}",
+                    report.agreeing,
+                    report.samples - report.unstable,
+                    report.unstable,
+                    report.max_mu_diff,
+                    stats.reference_len,
+                    stats.precision,
+                    stats.period,
+                    stats.bla_levels,
+                );
+                assert!(report.passes(), "{name} [{tier}, {setup}]: {report:?}");
+            }
             seen.push(tier);
         }
     }

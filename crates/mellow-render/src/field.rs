@@ -6,13 +6,14 @@
 //! tier for a view ([`Tier::for_spacing`]), computes the reference orbit once for the
 //! perturbation tiers, and then iterates single pixels.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use mellow_fractal::{
-    Delta, Escape, ReferenceOrbit, escape_time, escape_time_fast, perturb, reference,
+    BlaTable, Escape, MixedPerturbation, Perturbation, escape_time, escape_time_fast,
 };
-use mellow_math::{BigFloat, F64Complex, FloatExpComplex};
+use mellow_math::{F64Complex, FloatExpComplex};
 
+use crate::reference::{CachedDelta, Reference, ReferenceMode, RenderCache};
 use crate::tier::Tier;
 use crate::view::View;
 
@@ -33,18 +34,36 @@ pub enum DirectKernel {
     Checked,
 }
 
-/// How to render: the direct kernel, and optionally a forced tier (for comparisons and tests;
-/// `None` picks the tier from the pixel spacing).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// How to render. The default is the fastest correct setup: checked direct kernel, tier by
+/// depth, nucleus reference, BLA and interior checks on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RenderOptions {
     /// Loop of the direct tier.
     pub kernel: DirectKernel,
-    /// Tier to use instead of [`Tier::for_spacing`].
+    /// Tier to use instead of [`Tier::for_spacing`] (for comparisons and tests).
     pub tier: Option<Tier>,
+    /// Reference point choice of the perturbation tiers.
+    pub reference: ReferenceMode,
+    /// BLA steps in the perturbation tiers.
+    pub bla: bool,
+    /// Interior checks (cycle detection) in the perturbation tiers.
+    pub interior: bool,
+}
+
+impl Default for RenderOptions {
+    fn default() -> Self {
+        Self {
+            kernel: DirectKernel::default(),
+            tier: None,
+            reference: ReferenceMode::default(),
+            bla: true,
+            interior: true,
+        }
+    }
 }
 
 /// How a field was rendered.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct RenderStats {
     /// The tier used.
     pub tier: Tier,
@@ -54,79 +73,101 @@ pub struct RenderStats {
     pub reference_len: usize,
     /// Whether the reference point escaped before `max_iter`.
     pub reference_escaped: bool,
-    /// Time spent computing the reference orbit.
+    /// Period of a nucleus reference.
+    pub period: Option<u32>,
+    /// Where the reference lies, in pixels from the view center (imaginary axis up).
+    pub reference_offset: (f64, f64),
+    /// The reference was kept from an earlier render (see [`RenderCache`]).
+    pub reference_reused: bool,
+    /// Time spent on the nucleus search and the reference orbit.
     pub reference_time: Duration,
+    /// Levels of the BLA table in use (0 without BLA).
+    pub bla_levels: usize,
+    /// Time spent building the BLA table (0 when a cached one was used).
+    pub bla_time: Duration,
 }
 
-impl Default for RenderStats {
-    /// A direct-tier render (no reference orbit).
-    fn default() -> Self {
-        Self {
-            tier: Tier::Direct,
-            precision: 0,
-            reference_len: 0,
-            reference_escaped: false,
-            reference_time: Duration::ZERO,
-        }
-    }
-}
-
-/// A view prepared for iterating single pixels: tier chosen, reference orbit computed.
+/// A view prepared for iterating single pixels: tier chosen, reference orbit and BLA table
+/// ready (in the [`RenderCache`] it borrows).
 #[derive(Debug)]
-pub struct PixelRenderer<'v> {
-    view: &'v View,
+pub struct PixelRenderer<'a> {
+    view: &'a View,
     max_iter: u32,
-    kernel: DirectKernel,
+    options: RenderOptions,
     /// Direct tier: center as `f64`, spacing as `f64`, and the cycle tolerance.
     center: (f64, f64),
     units_per_pixel: f64,
     cycle_eps: f64,
-    orbit: Option<ReferenceOrbit>,
+    /// Perturbation tiers: the reference, and `view center − C`.
+    reference: Option<&'a Reference>,
+    offset: FloatExpComplex,
     stats: RenderStats,
 }
 
-impl<'v> PixelRenderer<'v> {
+impl<'a> PixelRenderer<'a> {
     /// Prepares `view` for iteration with at most `max_iter` steps per pixel (clamped to
-    /// [`Field::MAX_ITER_LIMIT`]). The reference orbit polls `cancelled`; `None` means it was
-    /// cancelled.
+    /// [`Field::MAX_ITER_LIMIT`]), reusing what `cache` holds where it fits. The reference
+    /// search polls `cancelled`; `None` means it was cancelled.
     #[must_use]
     pub fn new(
-        view: &'v View,
+        view: &'a View,
         max_iter: u32,
         options: RenderOptions,
+        cache: &'a mut RenderCache,
         cancelled: impl Fn() -> bool,
     ) -> Option<Self> {
         let max_iter = max_iter.min(Field::MAX_ITER_LIMIT);
         let tier = options
             .tier
             .unwrap_or_else(|| Tier::for_spacing(view.spacing()));
-        let start = Instant::now();
-        let orbit = if tier.is_perturbation() {
-            // The center may carry fewer bits if its size changed outside `View::set_size`.
-            let mut c = view.center.clone();
-            let bits = view.precision();
-            c.re.set_precision(c.re.precision().max(bits));
-            c.im.set_precision(c.im.precision().max(bits));
-            Some(reference(&c, max_iter, cancelled)?)
+        let mut stats = RenderStats {
+            tier,
+            ..RenderStats::default()
+        };
+        let prep = if tier.is_perturbation() {
+            Some(cache.prepare(
+                view,
+                max_iter,
+                tier,
+                options.reference,
+                options.bla,
+                cancelled,
+            )?)
         } else {
             None
         };
+        let cache: &'a RenderCache = cache;
+        let reference = prep.and(cache.reference());
+        let mut offset = FloatExpComplex::ZERO;
+        if let (Some(prep), Some(r)) = (prep, reference) {
+            offset = r.offset_of(view);
+            let s = view.spacing();
+            let orbit = r.orbit();
+            stats.precision = r.bits();
+            stats.reference_len = orbit.len();
+            stats.reference_escaped = orbit.escaped();
+            stats.period = orbit.period();
+            stats.reference_offset = ((-offset.re / s).to_f64(), (-offset.im / s).to_f64());
+            stats.reference_reused = prep.reused;
+            stats.reference_time = prep.reference_time;
+            stats.bla_time = prep.bla_time;
+            if options.bla {
+                stats.bla_levels = match tier {
+                    Tier::PerturbF64 => F64Complex::table(r).map_or(0, BlaTable::levels),
+                    _ => FloatExpComplex::table(r).map_or(0, BlaTable::levels),
+                };
+            }
+        }
         let units_per_pixel = view.units_per_pixel();
-        let stats = RenderStats {
-            tier,
-            precision: orbit.as_ref().map_or(0, |_| view.precision()),
-            reference_len: orbit.as_ref().map_or(0, ReferenceOrbit::len),
-            reference_escaped: orbit.as_ref().is_some_and(ReferenceOrbit::escaped),
-            reference_time: start.elapsed(),
-        };
         Some(Self {
             view,
             max_iter,
-            kernel: options.kernel,
+            options,
             center: view.center_f64(),
             units_per_pixel,
             cycle_eps: CYCLE_EPS_PER_PIXEL * units_per_pixel,
-            orbit,
+            reference,
+            offset,
             stats,
         })
     }
@@ -146,9 +187,15 @@ impl<'v> PixelRenderer<'v> {
     /// Iterates pixel `(x, y)`.
     #[must_use]
     pub fn pixel(&self, x: u32, y: u32) -> Escape {
-        match (self.stats.tier, &self.orbit) {
-            (Tier::PerturbF64, Some(orbit)) => self.perturb::<F64Complex>(orbit, x, y),
-            (Tier::PerturbFloatExp, Some(orbit)) => self.perturb::<FloatExpComplex>(orbit, x, y),
+        match (self.stats.tier, self.reference) {
+            (Tier::PerturbF64, Some(r)) => self.perturb::<F64Complex>(r, x, y),
+            (Tier::PerturbFloatExp, Some(r)) => {
+                let mixed = MixedPerturbation {
+                    floatexp: self.perturbation::<FloatExpComplex>(r),
+                    f64: self.perturbation::<F64Complex>(r),
+                };
+                mixed.pixel(self.view.pixel_delta(x, y) + self.offset, self.max_iter)
+            }
             _ => {
                 // Same arithmetic as Phase 1's `View::pixel_to_complex`, so direct renders stay
                 // bit-identical to the baselines.
@@ -157,7 +204,7 @@ impl<'v> PixelRenderer<'v> {
                     .screen_offset(f64::from(x) + 0.5, f64::from(y) + 0.5);
                 let re = self.center.0 + dx * self.units_per_pixel;
                 let im = self.center.1 + dy * self.units_per_pixel;
-                match self.kernel {
+                match self.options.kernel {
                     DirectKernel::Plain => escape_time(re, im, self.max_iter),
                     DirectKernel::Checked => {
                         escape_time_fast(re, im, self.max_iter, self.cycle_eps)
@@ -167,9 +214,17 @@ impl<'v> PixelRenderer<'v> {
         }
     }
 
-    fn perturb<D: Delta>(&self, orbit: &ReferenceOrbit, x: u32, y: u32) -> Escape {
-        let dc = D::from_floatexp(self.view.pixel_delta(x, y));
-        perturb(D::reference(orbit), dc, self.max_iter)
+    fn perturbation<'r, D: CachedDelta>(&self, r: &'r Reference) -> Perturbation<'r, D> {
+        Perturbation {
+            reference: D::reference(r.orbit()),
+            bla: if self.options.bla { D::table(r) } else { None },
+            interior: self.options.interior,
+        }
+    }
+
+    fn perturb<D: CachedDelta>(&self, r: &Reference, x: u32, y: u32) -> Escape {
+        let dc = D::from_floatexp(self.view.pixel_delta(x, y) + self.offset);
+        self.perturbation::<D>(r).pixel(dc, self.max_iter)
     }
 }
 
@@ -237,10 +292,9 @@ pub fn render_cpu(view: &View, max_iter: u32) -> Field {
         .expect("a render that is never cancelled completes")
 }
 
-/// Like [`render_cpu`] with `options`, polling `cancelled` during the reference orbit and
+/// Like [`render_cpu`] with `options`, polling `cancelled` during the reference search and
 /// before each pixel, and returning `None` as soon as it reports `true` (per pixel, because one
-/// deep row can take seconds). Used by interactive frontends to drop renders that a newer view
-/// superseded.
+/// deep row can take seconds).
 ///
 /// `max_iter` is clamped to [`Field::MAX_ITER_LIMIT`].
 #[must_use]
@@ -250,7 +304,21 @@ pub fn render_cpu_cancellable(
     options: RenderOptions,
     cancelled: impl Fn() -> bool,
 ) -> Option<Field> {
-    let renderer = PixelRenderer::new(view, max_iter, options, &cancelled)?;
+    render_cpu_cached(view, max_iter, options, &mut RenderCache::new(), cancelled)
+}
+
+/// Like [`render_cpu_cancellable`], reusing (and updating) the reference and BLA table in
+/// `cache`. Interactive frontends keep one cache across frames, so nearby views skip the
+/// reference search.
+#[must_use]
+pub fn render_cpu_cached(
+    view: &View,
+    max_iter: u32,
+    options: RenderOptions,
+    cache: &mut RenderCache,
+    cancelled: impl Fn() -> bool,
+) -> Option<Field> {
+    let renderer = PixelRenderer::new(view, max_iter, options, cache, &cancelled)?;
     let len = view.width as usize * view.height as usize;
     let mut mu = Vec::with_capacity(len);
     let mut iter = Vec::with_capacity(len);
@@ -288,7 +356,9 @@ pub fn render_pixels(
     options: RenderOptions,
     pixels: &[(u32, u32)],
 ) -> (Vec<Escape>, RenderStats) {
-    let renderer = PixelRenderer::new(view, max_iter, options, || false).expect("never cancelled");
+    let mut cache = RenderCache::new();
+    let renderer =
+        PixelRenderer::new(view, max_iter, options, &mut cache, || false).expect("never cancelled");
     let escapes = pixels.iter().map(|&(x, y)| renderer.pixel(x, y)).collect();
     (escapes, renderer.stats().clone())
 }
@@ -307,6 +377,7 @@ mod tests {
         let options = RenderOptions {
             kernel,
             tier: Some(Tier::Direct),
+            ..RenderOptions::default()
         };
         render_cpu_cancellable(view, max_iter, options, || false).expect("not cancelled")
     }
@@ -415,7 +486,10 @@ mod tests {
         let s = &field.stats;
         assert_eq!(s.tier, Tier::PerturbFloatExp);
         assert_eq!((s.reference_len, s.reference_escaped), (3001, false));
-        assert_eq!(s.precision, deep.precision());
+        assert_eq!(
+            s.precision,
+            deep.precision() + crate::reference::REFERENCE_EXTRA_BITS
+        );
         // c = i is a Misiurewicz point: everything around it escapes, after ~1100 iterations.
         let (escaped, _, _) = field.class_counts();
         assert_eq!(escaped, 16 * 9);

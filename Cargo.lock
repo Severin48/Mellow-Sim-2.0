@@ -2125,6 +2125,7 @@ dependencies = [
  "env_logger",
  "image",
  "log",
+ "mellow-fractal",
  "mellow-gpu",
  "mellow-math",
  "mellow-render",
@@ -2178,6 +2179,7 @@ dependencies = [
 name = "mellow-render"
 version = "0.1.0"
 dependencies = [
+ "log",
  "mellow-fractal",
  "mellow-math",
  "serde",

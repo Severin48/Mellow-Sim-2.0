@@ -18,12 +18,12 @@ A deep-zoom Mandelbrot explorer in Rust (wgpu compute + egui GUI). The design is
 | Crate | Role |
 |---|---|
 | `crates/mellow-math` | `FloatExp`, `BigFloat` trait (`Big` = astro-float, `DashuFloat` alt), complex types |
-| `crates/mellow-fractal` | Iteration math, reference orbits, perturbation, ground truth, BLA (no GPU deps) |
+| `crates/mellow-fractal` | Iteration math, reference orbits, nucleus finding, perturbation, BLA, ground truth (no GPU deps) |
 | `crates/mellow-gpu` | wgpu device/adapter selection (`select_adapter`, `device_descriptor`), compute pipelines |
-| `crates/mellow-render` | View (BigFloat center), tiers, Scene TOML, CPU field render, coloring |
+| `crates/mellow-render` | View (BigFloat center), tiers, Scene TOML, `RenderCache` (reference/BLA reuse), CPU field render, coloring |
 | `crates/mellow-export` | PNG/EXR, ffmpeg video |
 | `apps/mellow-gui` | eframe app (`mellow-gui [SCENE.toml]`); shares the GPU device through `GpuContext::from_parts` |
-| `apps/mellow-cli` | Binary `mellow`: `gpu` (adapter report), `render` (PNG still, CPU; `--scene`, `--save-scene`, `--tier`, `--max-iter auto`, `--plain`) |
+| `apps/mellow-cli` | Binary `mellow`: `gpu` (adapter report), `render` (PNG still, CPU; `--scene`, `--save-scene`, `--tier`, `--max-iter auto`, `--plain`, `--reference auto\|center`, `--no-bla`, `--no-interior`), `nucleus` (find a minibrot near a view; `--save-scene`) |
 
 Internal crates are listed commented out in the root `[workspace.dependencies]`. Uncomment one
 when it is first used (cargo warns about unused workspace dependencies).
@@ -36,9 +36,10 @@ cargo test --workspace
 ```
 Render outputs go to `output/` (gitignored). Commit only when the user asks.
 Test locations are `scenes/test/*.toml`; `crates/mellow-render/tests/scenes_ground_truth.rs`
-checks each against BigFloat ground truth (~13 s, part of `cargo test`).
-Benchmarks: `cargo bench -p <crate> --bench <name> -- <criterion args>`. Without `--bench`, the
-criterion args reach the lib's test harness and fail.
+checks each against BigFloat ground truth (~15 s, part of `cargo test`).
+Benchmarks: `cargo bench -p <crate> --bench <name> -- <criterion args>` (benches: `mellow-math`
+`bigfloat`, `mellow-fractal` `escape` and `perturb`). Without `--bench`, the criterion args
+reach the lib's test harness and fail.
 
 ## Gotchas
 - `wgpu` must be the same version eframe uses (now wgpu 30 / eframe 0.38). Bump them together.

@@ -22,13 +22,15 @@ pub const DIRECT_MIN_SPACING: f64 = 1e-7;
 pub const F64_DELTA_MIN_SPACING: f64 = 1e-290;
 
 /// An iteration method.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Tier {
     /// Plain `z ← z² + c` in `f64` per pixel (with interior checks).
+    #[default]
     Direct,
     /// Perturbation around one BigFloat reference orbit, `f64` deltas, rebasing.
     PerturbF64,
-    /// Perturbation around one BigFloat reference orbit, [`FloatExp`] deltas, rebasing.
+    /// Perturbation around one BigFloat reference orbit, [`FloatExp`] deltas (switching to
+    /// `f64` steps where `δz` allows), rebasing.
     PerturbFloatExp,
 }
 

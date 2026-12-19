@@ -1,0 +1,9 @@
+description = "Period-39 minibrot near the seahorse point P (size 2.2e-6), filling a third of the height. f64 deltas, nucleus reference; about 10% interior."
+source = "mellow nucleus --scene scenes/test/seahorse-1e-6.toml --save-scene"
+center_re = "-0.743642301657885946118597319433777835873"
+center_im = "0.13182651981259472349919301230551915131"
+zoom = "461716.24033575313"
+width = 1280
+height = 720
+max_iter = 8192
+palette = "default"

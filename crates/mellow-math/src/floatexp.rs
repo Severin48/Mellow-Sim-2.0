@@ -141,6 +141,29 @@ impl FloatExp {
         }
     }
 
+    /// The square root (`NaN` for negative values).
+    #[must_use]
+    pub fn sqrt(self) -> Self {
+        if self.e % 2 == 0 {
+            Self::new(self.m.sqrt(), self.e / 2)
+        } else {
+            // Odd exponent: move one factor 2 into the mantissa (e − 1 is even).
+            Self::new((2.0 * self.m).sqrt(), (self.e - 1) / 2)
+        }
+    }
+
+    /// The larger of two values (`self` if they compare equal or unordered).
+    #[must_use]
+    pub fn max(self, other: Self) -> Self {
+        if other > self { other } else { self }
+    }
+
+    /// The smaller of two values (`self` if they compare equal or unordered).
+    #[must_use]
+    pub fn min(self, other: Self) -> Self {
+        if other < self { other } else { self }
+    }
+
     /// `log₂|self|` (−∞ for 0).
     #[must_use]
     pub fn log2(self) -> f64 {
@@ -385,6 +408,22 @@ mod tests {
         assert_eq!(FloatExp::new(1.0, 1024).to_f64(), f64::INFINITY);
         assert_eq!(FloatExp::new(-1.0, 5000).to_f64(), f64::NEG_INFINITY);
         assert_eq!(FloatExp::new(1.0, -1100).to_f64(), 0.0);
+    }
+
+    #[test]
+    fn sqrt_min_max() {
+        for x in [4.0, 2.0, 0.5, 1e-300, 3e300, 0.0] {
+            assert_eq!(FloatExp::from_f64(x).sqrt().to_f64(), x.sqrt(), "{x}");
+        }
+        assert!(rel(fe("1e-3000").sqrt(), fe("1e-1500")) < 1e-13);
+        // One of x and 2x has an odd binary exponent.
+        for s in ["1e-3001", "2e-3001", "8e3001", "1.6e3002"] {
+            assert!(rel(fe(s).sqrt().sqr(), fe(s)) < 1e-13, "{s}");
+        }
+        assert!(FloatExp::from_f64(-1.0).sqrt().mantissa().is_nan());
+        let (a, b) = (fe("1e-400"), fe("2e-400"));
+        assert_eq!((a.max(b), a.min(b)), (b, a));
+        assert_eq!((b.max(a), b.min(a)), (b, a));
     }
 
     #[test]

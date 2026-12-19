@@ -9,6 +9,7 @@ name = "mellow"
 path = "src/main.rs"
 
 [dependencies]
+mellow-fractal.workspace = true
 mellow-gpu.workspace = true
 mellow-math.workspace = true
 mellow-render.workspace = true

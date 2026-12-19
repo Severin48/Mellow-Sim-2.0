@@ -117,7 +117,11 @@ so it stops at 1e-7 with a 5× margin. Perturbation rounds relative to `δz` and
 
 - **FloatExp** (extended range): a mantissa plus a separate integer exponent, normalized
   lazily. It lifts the f32 limit of 1e-38 and the f64 limit of 1e-308. Because BLA skips most
-  iterations at depth, FloatExp's per-step overhead matters little in practice.
+  iterations at depth, FloatExp's per-step overhead matters little in practice. On the CPU a
+  FloatExp pixel also runs plain **f64 steps** while `|δz|` is far inside the f64 range and
+  `|δc|` is negligible next to it (`MixedPerturbation`: `|δz|_1 > max(2⁻⁵⁰⁰, 2⁶⁰·|δc|_1)`),
+  and switches back to FloatExp when a rebase makes `|δz|` tiny again. With BLA this took c = i
+  at 1e-300 from 32.7 s (P2.3) to 0.44 s at 1280×720.
 - The **view center** is stored as `BigFloat` (precision grows with depth: about
   `log2(1/pixel_spacing) + 64` bits). **Zoom** is stored as FloatExp.
 - Iteration counts at depth reach 1e6 to 1e9, beyond the 24-bit f32 mantissa. The integer
@@ -149,8 +153,12 @@ compiled as the alternative for very deep orbits and as a cross-check (tests req
 backends to give identical orbits and ground truth). Both crates spend most of the time at low
 precision on allocation and normalization (a 128-bit step does about 10 ns of arithmetic). A
 custom fixed-point type with in-place `sqr_add` would close that gap, but the orbit is one per
-view and not the bottleneck there, so it is not written; revisit if reference-orbit time shows
-up in P2.4's profiles. Ground truth (`mellow_fractal::ground_truth`) iterates 1e5 steps at 4096
+view and not the bottleneck there, so it is not written. **Settled in P2.4:** reference orbits
+take 1000 steps in 1.5 ms (astro) / 2.2 ms (dashu) at 1152 bits (1e-300) and 7.3 / 5.1 ms at
+3520 bits (1e-1000) (`cargo bench -p mellow-fractal --bench perturb`), so a 5000-step reference
+at 1e-1000 (with nucleus search) costs ~150 ms against seconds of pixels. Neither a
+precision-dependent backend nor a fixed-point type is worth it while pixels run on one CPU
+thread; revisit once the GPU makes pixels cheap (Phase 3). Ground truth (`mellow_fractal::ground_truth`) iterates 1e5 steps at 4096
 bits in 0.95 s for a full-mantissa point (0.16 s for c = i, whose iterates are short).
 
 ### 3.2 Perturbation
@@ -169,9 +177,11 @@ to the GPU once per reference.
 view precision and stores `Z_0 … Z_N` as both `F64Complex` and `FloatExpComplex` (N = escape
 index or `max_iter`). `mellow_fractal::perturb` is one generic loop over a small `Delta` trait
 (`F64Complex`, `FloatExpComplex`), computing `(2·Z + δz)·δz + δc` per step. Pixels get
-`δc = offset · spacing` from `View::pixel_delta`, never a BigFloat pixel coordinate. The
-reference is the view center; there are no interior checks in this loop yet, so interior
-pixels run to `max_iter`.
+`δc = offset · spacing` from `View::pixel_delta`, never a BigFloat pixel coordinate.
+
+**P2.4.** `Perturbation { reference, bla, interior }` adds BLA steps (§3.4), a periodic
+reference that runs cyclically (§3.5) and interior checks (§3.6). The reference comes from
+`mellow_render::RenderCache` (§3.5), which keeps it across frames.
 
 **Accuracy.** Rounding in the loop acts like a shift of `c` by about `n · 2⁻⁵³ · d` pixels
 (`n` iterations, `d` pixels from the reference). That is invisible except for pixels whose
@@ -215,6 +225,27 @@ validity radius `r`:
   implemented except possibly as a benchmark comparison.
 - The exact constants (ε, safety factors) are tuned against ground truth in tests.
 
+**Implementation (P2.4, `mellow_fractal::bla`).** Levels of length 2, 4, 8, … (single steps
+are not stored, `BLA_MIN_LEVEL = 1`: a plain step costs as much as applying one); level `k`
+entry `j` starts at reference index `1 + j·2^(k+1)`. Entries are built and merged in FloatExp,
+then stored as `BlaStep<D>` for the delta type (an f64 entry whose `A`/`B` would overflow gets
+`r = 0`). Validity is tested as `|re| + |im| < r` (L1 norm, no squares to underflow). Radii
+never grow with the level at the same `m`, so the lookup climbs from the shortest step and stops
+at the first that fails.
+
+- **ε is pixel-relative, not the type's precision** (D15): `ε = 2⁻³⁰ · spacing / |δc|_max`
+  (`bla_epsilon`). Dropping `δz²` where `|δz| = ε·|Z|` shifts a pixel by about `ε·d` pixels
+  (`d` = distance from the reference in pixels), so this bounds the shift at 2⁻³⁰ px per
+  binding step at any image size. Worst `|Δμ|` over the test scenes (1e-30 seahorse, 65000
+  iterations): 2⁻²⁶ px 0.014 (fails), 2⁻²⁸ 0.0027, 2⁻³⁰ 0.00063. A fixed ε = 2⁻⁵³ never applied
+  at shallow depth, 2⁻²⁴ failed at 1e-12, and 2⁻³⁶ was needed at 1280×720.
+- Build time: 100k reference steps in 12 ms (f64 and FloatExp tables). Pixel rates
+  (criterion, 64 pixels): f64 deltas at P 1e-30 310 M → 1650 M iterations/s with BLA,
+  FloatExp at c = i 1e-300 21 M → 259 M/s. At shallow perturbation depths (1e-7…1e-12) BLA
+  rarely applies and the failed lookups cost 5–10%; a back-off after failed lookups was tried
+  and made deep views 2.6× slower (they need lookups right after each rebase), so it was
+  dropped.
+
 ### 3.5 Reference selection and nucleus finding
 
 - Default reference: the view center.
@@ -225,6 +256,25 @@ validity radius `r`:
 - **Reuse:** while the view zooms in around the same point, the reference and BLA table stay
   valid. Only `δc` changes, and the BLA table is rebuilt when `|δc|_max` changes a lot. A
   higher max-iteration count only *extends* the orbit.
+
+**Implementation (P2.4, D16).** `mellow_fractal::nucleus`: `ball_period` iterates the view
+center with a ball of the view's half-diagonal (`r ← (2|z| + r)·r + radius`) and returns the
+first `n` where the ball contains 0; `newton_nucleus` refines `c` for `z_p(c) = 0` in BigFloat
+(derivative and step in FloatExp, ≤ 64 steps, tolerance `2^(16 − bits)`); `size_estimate` gives
+the minibrot's size from the periodic orbit (`1/(β·λ²)`). `periodic_reference` iterates P − 1
+steps and stores an exact `Z_P = 0`; the pixel loop's rebase at the last index (`m == last`,
+§3.3) then wraps it around, so no special code is needed. CLI: `mellow nucleus` prints
+period, coordinates and size and can save a scene around the minibrot.
+
+`mellow_render::RenderCache::prepare` (CLI and GUI worker): in `auto` mode (default; `center`
+is the alternative) a nucleus found within 1 half-diagonal of the view center becomes the
+reference, else the center (with `search_limit = max_iter`: a higher limit searches again).
+Precision is the view's + 64 bits (`REFERENCE_EXTRA_BITS`), so the reference survives zooming
+in. It is reused while the precision suffices, the view center lies within 2 half-diagonals of
+it, the mode matches, and the period search would not change; a bounded center orbit is
+*extended* when `max_iter` grows. BLA tables are rebuilt when `|δc|_max` grows at all or
+shrinks more than 16× (`BLA_REBUILD_RATIO`). Reference and nucleus search poll the
+cancellation flag.
 - **Memory:** 1e9 reference steps × 8 B (complex f32) = 8 GB. A VRAM budget caps the orbit
   length. A single storage binding holds at most 2 GiB (≈268M complex-f32 steps), so long orbits
   (and BLA tables) are split into segments across several bindings or uploaded as a moving
@@ -244,6 +294,17 @@ validity radius `r`:
   Its tolerance is relative to the pixel spacing (1e-4 × spacing): 1e-2 × spacing already
   misjudged slowly escaping pixels near parabolic points. The checked path gives byte-identical
   images to the plain loop on the baseline views.
+- **Interior checks in perturbation (P2.4, D17).** Brent on the joint state `(m, δz)` after
+  step and rebase: a pixel is proven interior when it returns to the saved reference index with
+  `δz` within 2⁻¹⁰·|δz| of the saved value (`CYCLE_REL_LOG2`) **and** the product of the step
+  derivatives since the save satisfies `|∂z/∂z_saved|² < 2⁻²⁰` (`CYCLE_MAX_DERIVATIVE_SQ`, a
+  strongly attracting cycle). The tolerance cannot be tight: rebase cancellation leaves noise
+  of ~2⁻¹⁸·|δz|. A tolerance relative to `|z|` gave false positives (a period-797 minibrot at
+  1e-598 was "100% proven", 88.6% actually escape). The derivative is an f64 product folded
+  into a FloatExp scale when it leaves 2^±200 (deep minis multiply factors of 10^±1000,
+  `∞·0 = NaN` otherwise). Cost: 10–20% on views without interior, up to 2× on BLA-heavy
+  minibrot views where the check runs between long BLA steps; deep minibrot interiors still
+  prove slowly (one Brent window per period). Adaptive checks are a follow-up.
 - **Accumulators for coloring:** stripe average (Härkönen), triangle inequality average,
   orbit traps, final angle `arg(z)`.
 - **Automatic max iterations** from the iteration histogram of the previous frame
@@ -408,6 +469,8 @@ a screenshot can be reopened as a location.
 - **Golden images:** small renders of `scenes/test/*` with a tolerant image diff.
 - **Benchmarks (criterion):** reference orbit speed per precision, BLA table build,
   pixel-iterations per second per tier and backend. Results are tracked across changes.
+  Benches: `mellow-math --bench bigfloat`, `mellow-fractal --bench escape` and `--bench
+  perturb`; the full-size table per phase is in `docs/plans/checklist.md`.
 - **Hard locations:** a curated set of deep, dense and glitch-prone locations.
 
 ## 9. Decision log
@@ -428,12 +491,12 @@ a screenshot can be reopened as a location.
 | D12 | wgpu version follows eframe's; bump both together | Decided |
 | D13 | GUI renders on a worker thread: newest request wins (generation counter), stale renders cancel cooperatively (per-pixel poll), the old frame is reprojected as a placeholder | Decided (Phase 1) |
 | D14 | CPU tiers by pixel spacing: direct f64 above 1e-7 (measured against ground truth, not the planned 1e-12), f64-delta perturbation above 1e-290, FloatExp below; one reference at the view center, rebasing, no glitch detection (§3.1–3.3) | Decided (P2.3) |
+| D15 | BLA ε relative to the pixel: `2⁻³⁰·spacing/|δc|_max` (a pixel shift bound), not the delta type's precision; levels from length 2; L1 validity test (§3.4) | Decided (P2.4) |
+| D16 | Reference: periodic nucleus (ball period + BigFloat Newton) within one half-diagonal, else the center; view precision + 64 bits; reused across frames (offset ≤ 2 half-diagonals, orbit extended, BLA rebuilt on 16× `|δc|_max` change); FloatExp pixels take f64 steps when safe; no precision-dependent backend or fixed-point (§3.1, §3.5) | Decided (P2.4) |
+| D17 | Perturbation interior check: Brent on `(m, δz)`, loose repeat tolerance 2⁻¹⁰·|δz| plus derivative gate `|∂z/∂z_saved|² < 2⁻²⁰` (§3.6) | Decided (P2.4) |
 
 ## 10. Open questions
 
-- Is a precision-dependent backend (dashu above ~2048 bits) or a custom fixed-point type with
-  in-place `sqr_add` worth it? Decide from reference-orbit timings in P2.4 (D9 settled the
-  default).
 - f16 versus f32 for raw-field channels (memory versus quality at 8K+).
 - How to generalize BLA for non-analytic formulas (e.g. Burning Ship needs special handling)
   once other formulas are added.

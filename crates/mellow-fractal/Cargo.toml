@@ -14,5 +14,9 @@ criterion.workspace = true
 name = "escape"
 harness = false
 
+[[bench]]
+name = "perturb"
+harness = false
+
 [lints]
 workspace = true

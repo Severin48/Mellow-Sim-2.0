@@ -201,13 +201,22 @@ impl MellowApp {
         } = result;
         log::debug!(
             "frame {generation}: {}x{}, zoom {:.3}, {}, {max_iter} iter (suggested \
-             {suggested_max_iter}), reference {} in {:.0} ms, total {:.0} ms",
+             {suggested_max_iter}), reference {} (period {:?}{}) in {:.0} ms, BLA {} levels \
+             in {:.0} ms, total {:.0} ms",
             view.width,
             view.height,
             view.zoom,
             stats.tier,
             stats.reference_len,
+            stats.period,
+            if stats.reference_reused {
+                ", reused"
+            } else {
+                ""
+            },
             stats.reference_time.as_secs_f64() * 1e3,
+            stats.bla_levels,
+            stats.bla_time.as_secs_f64() * 1e3,
             elapsed.as_secs_f64() * 1e3
         );
         // Only a frame rendered with the current limit may move it, so one suggestion is applied
@@ -381,17 +390,22 @@ impl MellowApp {
         if let Some(s) = &self.shown {
             lines.push(format!("tier {}", s.stats.tier.label()));
             if s.stats.tier.is_perturbation() {
+                let st = &s.stats;
+                let kind = match st.period {
+                    Some(p) => format!("nucleus, period {p}"),
+                    None if st.reference_escaped => "center, escaped".to_owned(),
+                    None => "center".to_owned(),
+                };
                 lines.push(format!(
-                    "ref  {} iterates{}, {} bits, {:.0} ms",
-                    s.stats.reference_len,
-                    if s.stats.reference_escaped {
-                        " (escaped)"
+                    "ref  {kind}, {} bits, {}",
+                    st.precision,
+                    if st.reference_reused {
+                        "reused".to_owned()
                     } else {
-                        ""
-                    },
-                    s.stats.precision,
-                    s.stats.reference_time.as_secs_f64() * 1e3
+                        format!("{:.0} ms", st.reference_time.as_secs_f64() * 1e3)
+                    }
                 ));
+                lines.push(format!("bla  {} levels", st.bla_levels));
             }
             lines.push(format!(
                 "time {:.0} ms (iter {})",

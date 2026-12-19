@@ -1,7 +1,7 @@
 //! Complex numbers over `f64`, [`FloatExp`] and any [`BigFloat`], with just the operations the
 //! Mandelbrot iteration needs.
 
-use std::ops::{Add, Mul, Neg, Sub};
+use std::ops::{Add, Div, Mul, Neg, Sub};
 
 use crate::{BigFloat, FloatExp};
 
@@ -29,6 +29,20 @@ impl F64Complex {
     #[must_use]
     pub fn norm_sqr(self) -> f64 {
         self.re * self.re + self.im * self.im
+    }
+
+    /// `|re| + |im|`, an upper bound of `|self|` that needs no square (and so cannot underflow
+    /// where `|self|` does not).
+    #[must_use]
+    pub fn norm_l1(self) -> f64 {
+        self.re.abs() + self.im.abs()
+    }
+}
+
+impl Sub for F64Complex {
+    type Output = Self;
+    fn sub(self, rhs: Self) -> Self {
+        Self::new(self.re - rhs.re, self.im - rhs.im)
     }
 }
 
@@ -110,6 +124,28 @@ impl FloatExpComplex {
     pub fn scale(self, k: FloatExp) -> Self {
         Self::new(self.re * k, self.im * k)
     }
+
+    /// `|self|`.
+    #[must_use]
+    pub fn norm(self) -> FloatExp {
+        self.norm_sqr().sqrt()
+    }
+
+    /// `|re| + |im|`, an upper bound of `|self|` that needs no multiplication.
+    #[must_use]
+    pub fn norm_l1(self) -> FloatExp {
+        self.re.abs() + self.im.abs()
+    }
+}
+
+impl Div for FloatExpComplex {
+    type Output = Self;
+    /// `self / rhs` (`NaN` parts for `rhs = 0`).
+    fn div(self, rhs: Self) -> Self {
+        let d = rhs.norm_sqr();
+        let n = self * Self::new(rhs.re, -rhs.im);
+        Self::new(n.re / d, n.im / d)
+    }
 }
 
 impl Add for FloatExpComplex {
@@ -179,6 +215,18 @@ impl<B: BigFloat> BigComplex<B> {
         Self::new(self.re.add(&rhs.re), self.im.add(&rhs.im))
     }
 
+    /// `self − rhs`.
+    #[must_use]
+    pub fn sub(&self, rhs: &Self) -> Self {
+        Self::new(self.re.sub(&rhs.re), self.im.sub(&rhs.im))
+    }
+
+    /// The exact value of `z` with a precision of `bits` (≥ 53 keeps it exact).
+    #[must_use]
+    pub fn from_floatexp(z: FloatExpComplex, bits: u32) -> Self {
+        Self::new(B::from_floatexp(z.re, bits), B::from_floatexp(z.im, bits))
+    }
+
     /// `self + (re + im·i)` for an `f64` offset (exact: the offset is converted at the
     /// precision of `self`).
     #[must_use]
@@ -225,6 +273,14 @@ mod tests {
         assert_eq!((-a).to_f64(), (-0.5, 1.25));
         assert_eq!(a.norm_sqr().to_f64(), 0.25 + 1.5625);
         assert_eq!(a.scale(FloatExp::from_f64(4.0)).to_f64(), (2.0, -5.0));
+        assert_eq!(a.norm_l1().to_f64(), 1.75);
+        let three_four = FloatExpComplex::from_f64(3.0, -4.0);
+        assert_eq!(three_four.norm().to_f64(), 5.0);
+        let q = ((a * b) / b).to_f64();
+        assert!(
+            (q.0 - 0.5).abs() < 1e-15 && (q.1 + 1.25).abs() < 1e-15,
+            "{q:?}"
+        );
     }
 
     #[test]
@@ -234,6 +290,8 @@ mod tests {
         assert_eq!(a + b, F64Complex::new(-1.5, -0.5));
         assert_eq!(a * b, F64Complex::new(-1.0 + 0.9375, 0.375 + 2.5));
         assert_eq!(a.norm_sqr(), 0.25 + 1.5625);
+        assert_eq!(a.norm_l1(), 1.75);
+        assert_eq!(a - b, F64Complex::new(2.5, -2.0));
         let deep = FloatExpComplex::new("1e-400".parse().unwrap(), FloatExp::from_f64(3.0));
         assert_eq!(F64Complex::from(deep), F64Complex::new(0.0, 3.0));
     }
@@ -261,6 +319,9 @@ mod tests {
             (zr - x).abs() < 1e-12 && (zi - y).abs() < 1e-12,
             "{zr} {zi} vs {x} {y}"
         );
+        let tiny = FloatExpComplex::new("1e-500".parse().unwrap(), FloatExp::from_f64(-0.5));
+        let back = c.add(&BigComplex::from_floatexp(tiny, 1792)).sub(&c);
+        assert_eq!(back.to_floatexp(), tiny);
         let moved = c.add_f64(0.25, -0.1).to_floatexp().to_f64();
         assert!((moved.0 + 0.5).abs() < 1e-15 && moved.1.abs() < 1e-15);
     }
