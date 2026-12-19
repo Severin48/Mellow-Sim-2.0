@@ -11,5 +11,5 @@ pub mod field;
 pub mod view;
 
 pub use color::{CosinePalette, colorize};
-pub use field::{Field, render_cpu};
+pub use field::{Field, render_cpu, render_cpu_cancellable};
 pub use view::{HOME_CENTER, HOME_HEIGHT, View};

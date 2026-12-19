@@ -1,0 +1,206 @@
+//! Background render worker: the seed of the render coordinator (architecture §4.3).
+//!
+//! The GUI thread sends [`RenderRequest`]s and never blocks. The worker drains its queue so only
+//! the newest request runs, abandons a render as soon as a newer request arrives, and sends each
+//! finished frame back as a [`RenderResult`].
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use mellow_render::{CosinePalette, View, colorize, render_cpu_cancellable};
+
+/// One frame to render.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RenderRequest {
+    /// Increases with every request; a result carries the generation it was rendered for.
+    pub generation: u64,
+    /// The region and image size to render.
+    pub view: View,
+    /// Iteration limit.
+    pub max_iter: u32,
+}
+
+/// A finished frame.
+#[derive(Debug, Clone)]
+pub struct RenderResult {
+    /// Generation of the request this frame answers.
+    pub generation: u64,
+    /// The view that was rendered (also gives the image size).
+    pub view: View,
+    /// Iteration limit used.
+    pub max_iter: u32,
+    /// Tightly packed RGBA8 rows, top row first.
+    pub rgba: Vec<u8>,
+    /// Wall time spent iterating and coloring.
+    pub elapsed: Duration,
+}
+
+/// Handle to the render thread. Dropping it cancels the current render and joins the thread.
+#[derive(Debug)]
+pub struct Worker {
+    requests: Option<Sender<RenderRequest>>,
+    results: Receiver<RenderResult>,
+    /// Generation of the newest request; renders of older generations stop early.
+    latest: Arc<AtomicU64>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Worker {
+    /// Starts the render thread. `notify` runs after each finished frame (the GUI passes
+    /// `request_repaint`, so a result shows up without waiting for input).
+    pub fn spawn(notify: impl Fn() + Send + 'static) -> Self {
+        let (req_tx, req_rx) = mpsc::channel();
+        let (res_tx, res_rx) = mpsc::channel();
+        let latest = Arc::new(AtomicU64::new(0));
+        let thread_latest = Arc::clone(&latest);
+        let thread = thread::Builder::new()
+            .name("mellow-render".into())
+            .spawn(move || run(&req_rx, &res_tx, &thread_latest, &notify))
+            .expect("spawning the render thread");
+        Self {
+            requests: Some(req_tx),
+            results: res_rx,
+            latest,
+            thread: Some(thread),
+        }
+    }
+
+    /// Queues a request. Any older request still queued or rendering is superseded.
+    pub fn request(&self, request: RenderRequest) {
+        self.latest.fetch_max(request.generation, Ordering::Relaxed);
+        if let Some(tx) = &self.requests {
+            // Fails only if the thread died (it logs its own panic); nothing more to do here.
+            let _ = tx.send(request);
+        }
+    }
+
+    /// The newest finished frame, if any arrived since the last call.
+    pub fn poll(&self) -> Option<RenderResult> {
+        self.results.try_iter().last()
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        // Cancel the running render, then close the queue so the thread's loop ends.
+        self.latest.store(u64::MAX, Ordering::Relaxed);
+        self.requests = None;
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// The worker loop: runs until the request sender is dropped.
+fn run(
+    requests: &Receiver<RenderRequest>,
+    results: &Sender<RenderResult>,
+    latest: &AtomicU64,
+    notify: &dyn Fn(),
+) {
+    while let Ok(first) = requests.recv() {
+        // Drain the queue: only the newest request is worth rendering.
+        let request = requests.try_iter().last().unwrap_or(first);
+        if let Some(result) = render(request, latest) {
+            if results.send(result).is_err() {
+                return;
+            }
+            notify();
+        }
+    }
+}
+
+/// Renders one request, or returns `None` if a newer request superseded it on the way.
+fn render(request: RenderRequest, latest: &AtomicU64) -> Option<RenderResult> {
+    let start = Instant::now();
+    let superseded = || latest.load(Ordering::Relaxed) != request.generation;
+    let field = render_cpu_cancellable(&request.view, request.max_iter, superseded)?;
+    let rgba = colorize(&field, &CosinePalette::DEFAULT);
+    Some(RenderResult {
+        generation: request.generation,
+        view: request.view,
+        max_iter: request.max_iter,
+        rgba,
+        elapsed: start.elapsed(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(generation: u64, width: u32, height: u32) -> RenderRequest {
+        RenderRequest {
+            generation,
+            view: View::home(width, height),
+            max_iter: 100,
+        }
+    }
+
+    /// Waits for the next result (the worker runs on its own thread).
+    fn wait(worker: &Worker) -> RenderResult {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(r) = worker.poll() {
+                return r;
+            }
+            assert!(Instant::now() < deadline, "no result from the worker");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn renders_a_request_and_notifies() {
+        let notified = Arc::new(AtomicU64::new(0));
+        let n = Arc::clone(&notified);
+        let worker = Worker::spawn(move || {
+            n.fetch_add(1, Ordering::Relaxed);
+        });
+        worker.request(request(1, 16, 9));
+        let result = wait(&worker);
+        assert_eq!(result.generation, 1);
+        assert_eq!(result.view, View::home(16, 9));
+        assert_eq!(result.rgba.len(), 16 * 9 * 4);
+        assert_eq!(notified.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn superseded_requests_are_not_rendered() {
+        let worker = Worker::spawn(|| {});
+        // A large first frame keeps the worker busy while the others queue up behind it.
+        worker.request(request(1, 2000, 2000));
+        worker.request(request(2, 32, 18));
+        worker.request(request(3, 16, 9));
+        let result = wait(&worker);
+        assert_eq!(result.generation, 3, "only the newest frame should arrive");
+        assert_eq!(result.rgba.len(), 16 * 9 * 4);
+        thread::sleep(Duration::from_millis(50));
+        assert!(worker.poll().is_none());
+    }
+
+    #[test]
+    fn render_stops_once_superseded() {
+        let latest = AtomicU64::new(2);
+        assert!(render(request(1, 64, 64), &latest).is_none());
+        latest.store(1, Ordering::Relaxed);
+        assert!(render(request(1, 64, 64), &latest).is_some());
+    }
+
+    #[test]
+    fn drop_joins_a_busy_worker_quickly() {
+        let worker = Worker::spawn(|| {});
+        // At 1e6 iterations this would take minutes if the render were not cancelled.
+        worker.request(RenderRequest {
+            generation: 1,
+            view: View::home(400, 400),
+            max_iter: 1_000_000,
+        });
+        thread::sleep(Duration::from_millis(20));
+        let start = Instant::now();
+        drop(worker);
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+}

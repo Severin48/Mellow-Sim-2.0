@@ -354,6 +354,7 @@ a screenshot can be reopened as a location.
 | D10 | TOML scene files | Proposed |
 | D11 | Prefer Vulkan (Windows/Linux) and Metal (macOS); shared adapter ranking for GUI and CLI | Decided |
 | D12 | wgpu version follows eframe's; bump both together | Decided |
+| D13 | GUI renders on a worker thread: newest request wins (generation counter), stale renders cancel cooperatively (per-pixel poll), the old frame is reprojected as a placeholder | Decided (Phase 1) |
 
 ## 10. Open questions
 

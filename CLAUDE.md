@@ -46,4 +46,6 @@ Render outputs go to `output/` (gitignored). Commit only when the user asks.
   ranking prefers Vulkan/Metal.
 - Max storage-buffer binding is 2 GiB (max buffer 4 GiB): large GPU data must be segmented.
 - The default log filter silences `wgpu_hal` warnings (Vulkan overlay layers spam them).
+  `RUST_LOG=info,mellow_gui=debug,wgpu_hal=error` logs every GUI frame (size, time): handy to
+  check the GUI without seeing it.
 - Shells: PowerShell 5.1 (no `&&`) and Git Bash are both available.

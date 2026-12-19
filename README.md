@@ -11,7 +11,9 @@ C++/OpenCL MellowSim.
   bloom, tone mapping and supersampling.
 - **Export**: PNG and EXR stills, and zoom videos through ffmpeg (NVENC, AMF, x265, ProRes).
 
-Status: project skeleton (Phase 0). See [documentation/architecture.md](documentation/architecture.md).
+Status: Phase 1 (first light) done: the GUI shows and navigates the set (single-threaded
+direct f64, usable to a zoom of about 1e13), and the CLI writes PNGs. Phase 2 (math
+performance) is next. See [documentation/architecture.md](documentation/architecture.md).
 
 ## Requirements
 

@@ -37,9 +37,25 @@ impl Field {
 /// by row. This is the Phase 1 reference renderer that later backends are measured against.
 #[must_use]
 pub fn render_cpu(view: &View, max_iter: u32) -> Field {
+    render_cpu_cancellable(view, max_iter, || false)
+        .expect("a render that is never cancelled completes")
+}
+
+/// Like [`render_cpu`], but polls `cancelled` before each pixel and returns `None` as soon as
+/// it reports `true` (per pixel, because one deep row can take seconds). Used by interactive
+/// frontends to drop renders that a newer view superseded.
+#[must_use]
+pub fn render_cpu_cancellable(
+    view: &View,
+    max_iter: u32,
+    cancelled: impl Fn() -> bool,
+) -> Option<Field> {
     let mut mu = Vec::with_capacity(view.width as usize * view.height as usize);
     for y in 0..view.height {
         for x in 0..view.width {
+            if cancelled() {
+                return None;
+            }
             let (re, im) = view.pixel_to_complex(x, y);
             // f32 is ample precision for coloring.
             mu.push(match escape_time(re, im, max_iter) {
@@ -48,11 +64,11 @@ pub fn render_cpu(view: &View, max_iter: u32) -> Field {
             });
         }
     }
-    Field {
+    Some(Field {
         width: view.width,
         height: view.height,
         mu,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -69,6 +85,25 @@ mod tests {
             let mu = field.mu_at(x, y);
             assert!(mu.is_finite() && mu > 0.0, "corner ({x}, {y}): mu = {mu}");
         }
+    }
+
+    #[test]
+    fn cancellable_render_stops_when_asked() {
+        use std::cell::Cell;
+
+        let view = View::home(8, 6);
+        let full = render_cpu_cancellable(&view, 100, || false).expect("not cancelled");
+        // Compare bit patterns: interior pixels are NaN, which never compares equal.
+        let bits = |f: &Field| f.mu.iter().map(|m| m.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&full), bits(&render_cpu(&view, 100)));
+        // Cancel after three pixels: the poll runs once per pixel.
+        let polls = Cell::new(0);
+        let cancelled = render_cpu_cancellable(&view, 100, || {
+            polls.set(polls.get() + 1);
+            polls.get() > 3
+        });
+        assert!(cancelled.is_none());
+        assert_eq!(polls.get(), 4);
     }
 
     #[test]
